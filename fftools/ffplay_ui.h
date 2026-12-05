@@ -115,7 +115,7 @@ enum { UI_MENU_OPEN = 1, UI_MENU_CLOSE, UI_MENU_FSR, UI_MENU_NR, UI_MENU_FG,
        /* everything else the hotkeys reach, so none of them has to be
         * remembered: the player maps each of these back to its own key. */
        UI_MENU_SHARP_UP, UI_MENU_SHARP_DOWN,
-       UI_MENU_FG_FLOW, UI_MENU_FG_RIFE, UI_MENU_FG_DEBUG,
+       UI_MENU_FG_FLOW, UI_MENU_FG_RIFE, UI_MENU_FG_DLSS, UI_MENU_FG_DEBUG,
        UI_MENU_VSR, UI_MENU_VSR_2X, UI_MENU_VSR_3X, UI_MENU_VSR_4X,
        UI_MENU_VR360, UI_MENU_VR360_RESET,
        UI_MENU_VR_DFISH, UI_MENU_VR_SBS180, UI_MENU_VR_EQUI360,
@@ -133,6 +133,8 @@ enum { UI_MENU_OPEN = 1, UI_MENU_CLOSE, UI_MENU_FSR, UI_MENU_NR, UI_MENU_FG,
  * hotkeys reach, and that list only ever grows. */
 typedef struct UIMenuState {
     int fsr, nr, fg, fg_mult, fg_rife, fg_debug;
+    int fg_dlss;        /* DLSS-G is the chosen frame-generation engine */
+    int fg_dlss_ok;     /* ... and it could actually run here */
     int lada, jasna, dlss;
     int vsr, vsr_scale;           /* vsr: the setting; vsr_scale: 2, 3 or 4 */
     int vr360, vr360_ok;          /* on; and whether this frame can take it */

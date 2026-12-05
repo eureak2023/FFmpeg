@@ -3063,6 +3063,10 @@ static struct {
 static void fg_push_ctx(void);
 static void fg_pop_ctx(void);
 
+/* Defined with the rest of the DLSS-G path, far below; the flow teardown
+ * owns it because the two share a size. */
+static void fg_nv_free(void);
+
 static void fg_destroy(void)
 {
     if (!hwgl_exiting) {
@@ -3088,6 +3092,11 @@ static void fg_destroy(void)
         /* fg.hof/hof2 and fg.ctx are boot-owned and live for the process. */
         if (fg.fg_tex)
             SDL_DestroyTexture(fg.fg_tex);
+
+        /* The DLSS-G surfaces hang off the same size as the flow, so
+         * they go with it. The programs are kept: they are size-free
+         * and rebuilding them on every resize is pure waste. */
+        fg_nv_free();
     }
     av_freep(&fg.conf_host);
     av_freep(&fg.conf_tmp);
@@ -3635,6 +3644,377 @@ static int fg_compute_flow(int sp, int sn)
 }
 
 /* Warp pass: prev+cur+flow -> fg_tex (native size, SDL target texture). */
+static struct {
+    int state;                 /* 0 = untried, 1 = ready, -1 = unavailable */
+    /* The generator's own shared surfaces (owned by ffplay_ngx.c). */
+    ID3D11Texture2D *col, *mvec, *out;
+    /* Our GL-registered twins, and the CopyResource pairs that link them.
+     * The colour one exists because the generator wants R8G8B8A8 and the
+     * player's frames are B8G8R8A8: a copy between those two is a
+     * cross-family copy, which D3D11 drops without a word, so GL does the
+     * conversion by rendering one into the other. */
+    ID3D11Texture2D *col_d3d, *mvec_d3d, *out_d3d;
+    HANDLE           col_obj, mvec_obj, out_obj;
+    GLuint           col_gl_tex, mvec_gl_tex, out_gl_tex;
+    GLuint           fbo;
+    GLuint           mv_prog, out_prog;
+    GLint            grid_loc, outsize_loc;
+    GLint            sat_loc, hdr_loc, peak_loc, gain_loc;
+    int              w, h;
+    int              ran;   /* a generated frame has reached the screen */
+} nvfg;
+
+/* ---- DLSS frame generation -------------------------------------------------
+ *
+ * The same flow field, a better interpolator: instead of warping the two real
+ * frames in fg_src, hand them to DLSS-G and let it produce the frame between
+ * them. The optical-flow pass is unchanged and still the source of motion -
+ * DLSS-G replaces only the warp.
+ *
+ * It wants motion vectors in pixels pointing from the current frame back to
+ * the previous one, which is exactly flow_tex[1] divided by 32 (see the note
+ * above ffg_evaluate in ffplay_ngxshim.c for how that was measured). So the
+ * whole conversion is one pass that resolves the grid-resolution integer
+ * field to a full-resolution RG16F one.
+ *
+ * Moving data between GL and the generator costs three full-frame copies,
+ * because a texture that carries the D3D11 share flags cannot also be
+ * registered with GL (the wall nr_gl_setup ran into): the generator owns
+ * three shared surfaces, this side owns ordinary GL twins, and CopyResource
+ * bridges them. Measured at 1080p on an RTX 5080 the copies are well under
+ * the warp they replace. */
+
+/* Bilinear resolve of the integer flow field, lifted verbatim from fg_src so
+ * the two cannot drift. */
+#define FLOW_BILINEAR_GLSL \
+    "vec2 sampleFlow(isampler2D t, vec2 pg) {\n" \
+    "    vec2 fs = vec2(textureSize(t, 0));\n" \
+    "    vec2 g  = clamp(pg - 0.5, vec2(0.0), fs - 1.0);\n" \
+    "    ivec2 g0 = ivec2(floor(g));\n" \
+    "    ivec2 g1 = min(g0 + 1, ivec2(fs) - 1);\n" \
+    "    vec2 f = g - vec2(g0);\n" \
+    "    vec2 a = vec2(texelFetch(t, g0, 0).xy);\n" \
+    "    vec2 b = vec2(texelFetch(t, ivec2(g1.x, g0.y), 0).xy);\n" \
+    "    vec2 c = vec2(texelFetch(t, ivec2(g0.x, g1.y), 0).xy);\n" \
+    "    vec2 d = vec2(texelFetch(t, g1, 0).xy);\n" \
+    "    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y) / 32.0;\n" \
+    "}\n"
+
+/* flow_tex[1] (cur->prev, S10.5, one vector per flowGrid pixels) to the
+ * full-resolution pixel-unit field the generator reads. Rendered at exactly
+ * the frame size, so gl_FragCoord is the pixel and no size uniform is
+ * needed. */
+static const char *fgmv_src =
+    "#version 330\n"
+    "uniform isampler2D flowBwd;\n"
+    "uniform float flowGrid;\n"
+    "out vec4 fragColor;\n"
+    FLOW_BILINEAR_GLSL
+    "void main() {\n"
+    "    vec2 mv = sampleFlow(flowBwd, gl_FragCoord.xy / flowGrid);\n"
+    "    fragColor = vec4(mv, 0.0, 0.0);\n"
+    "}\n";
+
+/* The generated frame on its way out, through the same colour and tone-map
+ * terms every other final pass applies - without them the generated frames
+ * would be the only ones untouched and the picture would pulse. */
+static const char *fgnv_src =
+    "#version 330\n"
+    "uniform sampler2D srcTex;\n"
+    "uniform vec2 outSize;\n"
+    "out vec4 fragColor;\n"
+    HDR_TM_GLSL
+    "void main() {\n"
+    "    vec3 c = texture(srcTex, gl_FragCoord.xy / outSize).rgb;\n"
+    "    if (hdrMode > 0.5)\n"
+    "        c = hdr_tonemap(c);\n"
+    "    fragColor = vec4(apply_sat(c), 1.0);\n"
+    "}\n";
+
+static int fsr_nvfg;          /* the setting; 0 = warp, 1 = DLSS-G */
+
+static void fg_nv_free(void)
+{
+    if (!hwgl_exiting) {
+        if (nvfg.col_obj)
+            hwgl.DXUnregisterObject(hwgl.gl_device, nvfg.col_obj);
+        if (nvfg.mvec_obj)
+            hwgl.DXUnregisterObject(hwgl.gl_device, nvfg.mvec_obj);
+        if (nvfg.out_obj)
+            hwgl.DXUnregisterObject(hwgl.gl_device, nvfg.out_obj);
+        if (nvfg.col_gl_tex)
+            gl.DeleteTextures(1, &nvfg.col_gl_tex);
+        if (nvfg.mvec_gl_tex)
+            gl.DeleteTextures(1, &nvfg.mvec_gl_tex);
+        if (nvfg.out_gl_tex)
+            gl.DeleteTextures(1, &nvfg.out_gl_tex);
+        if (nvfg.fbo && gl.DeleteFramebuffers)
+            gl.DeleteFramebuffers(1, &nvfg.fbo);
+    }
+    if (nvfg.col_d3d)
+        ID3D11Texture2D_Release(nvfg.col_d3d);
+    if (nvfg.mvec_d3d)
+        ID3D11Texture2D_Release(nvfg.mvec_d3d);
+    if (nvfg.out_d3d)
+        ID3D11Texture2D_Release(nvfg.out_d3d);
+    nvfg.col_obj = nvfg.mvec_obj = nvfg.out_obj = NULL;
+    nvfg.col_gl_tex = nvfg.mvec_gl_tex = nvfg.out_gl_tex = nvfg.fbo = 0;
+    nvfg.col_d3d = nvfg.mvec_d3d = nvfg.out_d3d = NULL;
+    nvfg.col = nvfg.mvec = nvfg.out = NULL;
+    nvfg.w = nvfg.h = 0;
+    ngx_fg_free_size();
+}
+
+/* An ordinary (unshared) D3D11 texture plus its GL registration. */
+static int fg_nv_twin(int w, int h, DXGI_FORMAT fmt, UINT bind, int rw,
+                      ID3D11Texture2D **tex, HANDLE *obj, GLuint *gltex)
+{
+    D3D11_TEXTURE2D_DESC td = { 0 };
+
+    td.Width            = w;
+    td.Height           = h;
+    td.MipLevels        = 1;
+    td.ArraySize        = 1;
+    td.Format           = fmt;
+    td.SampleDesc.Count = 1;
+    td.Usage            = D3D11_USAGE_DEFAULT;
+    td.BindFlags        = bind;
+    if (FAILED(ID3D11Device_CreateTexture2D(hwgl.device, &td, NULL, tex)))
+        return -1;
+    gl.GenTextures(1, gltex);
+    *obj = hwgl.DXRegisterObject(hwgl.gl_device, *tex, *gltex, GL_TEXTURE_2D,
+                                 rw ? WGL_ACCESS_READ_WRITE_NV
+                                    : WGL_ACCESS_READ_ONLY_NV);
+    return *obj ? 0 : -1;
+}
+
+static int fg_nv_setup(int w, int h)
+{
+    if (nvfg.state < 0)
+        return -1;
+    if (nvfg.w == w && nvfg.h == h && nvfg.out)
+        return 0;
+    fg_nv_free();
+
+    if (!gl.GenFramebuffers || !hwgl.DXRegisterObject) {
+        nvfg.state = -1;
+        return -1;
+    }
+    if (ngx_fg_init() < 0 ||
+        ngx_fg_ensure(w, h, hdr_active ? 1 : 0,
+                      &nvfg.col, &nvfg.mvec, &nvfg.out) < 0) {
+        nvfg.state = -1;
+        return -1;
+    }
+
+    if (!nvfg.mv_prog) {
+        nvfg.mv_prog  = build_program(vertex_src, fgmv_src);
+        nvfg.out_prog = build_program(vertex_src, fgnv_src);
+        if (!nvfg.mv_prog || !nvfg.out_prog) {
+            av_log(NULL, AV_LOG_WARNING, "DLSS-FG: shader build failed\n");
+            nvfg.state = -1;
+            return -1;
+        }
+        nvfg.grid_loc    = gl.GetUniformLocation(nvfg.mv_prog, "flowGrid");
+        nvfg.outsize_loc = gl.GetUniformLocation(nvfg.out_prog, "outSize");
+        nvfg.sat_loc     = gl.GetUniformLocation(nvfg.out_prog, "satAmt");
+        nvfg.hdr_loc     = gl.GetUniformLocation(nvfg.out_prog, "hdrMode");
+        nvfg.peak_loc    = gl.GetUniformLocation(nvfg.out_prog, "hdrPeak");
+        nvfg.gain_loc    = gl.GetUniformLocation(nvfg.out_prog, "hdrGain");
+    }
+
+    /* The colour and flow twins are rendered into, so read-write; the
+     * result twin is only sampled, so read-only. */
+    if (fg_nv_twin(w, h, DXGI_FORMAT_R8G8B8A8_UNORM,
+                   D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 1,
+                   &nvfg.col_d3d, &nvfg.col_obj, &nvfg.col_gl_tex) < 0 ||
+        fg_nv_twin(w, h, DXGI_FORMAT_R16G16_FLOAT,
+                   D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 1,
+                   &nvfg.mvec_d3d, &nvfg.mvec_obj, &nvfg.mvec_gl_tex) < 0 ||
+        fg_nv_twin(w, h, DXGI_FORMAT_R8G8B8A8_UNORM,
+                   D3D11_BIND_SHADER_RESOURCE, 0,
+                   &nvfg.out_d3d, &nvfg.out_obj, &nvfg.out_gl_tex) < 0) {
+        av_log(NULL, AV_LOG_WARNING, "DLSS-FG: GL twin textures failed\n");
+        goto fail;
+    }
+    gl.GenFramebuffers(1, &nvfg.fbo);
+    if (!nvfg.fbo)
+        goto fail;
+
+    nvfg.w = w;
+    nvfg.h = h;
+    nvfg.state = 1;
+    return 0;
+
+fail:
+    fg_nv_free();
+    nvfg.state = -1;
+    return -1;
+}
+
+/* Produce the midpoint of the pair into fg.fg_tex, the same target fg_warp
+ * writes, so everything downstream is unchanged. sn is the slot holding the
+ * current real frame. Returns 0 on success. */
+static int64_t nv_time;
+static int     nv_time_n;
+
+static int fg_nv_frame(SDL_Renderer *renderer, int sn, int w, int h,
+                       int tonemap)
+{
+    GLint prev_prog = 0, prev_active = 0, prev_tex = 0, prev_fbo = 0;
+    GLboolean blend, scissor;
+    ID3D11DeviceContext *ctx = hwgl.dcontext;
+    int64_t t0 = 0;
+
+    if (fg_nv_setup(w, h) < 0)
+        return -1;
+    if (fg.fg_w != w || fg.fg_h != h || !fg.fg_tex) {
+        if (fg.fg_tex)
+            SDL_DestroyTexture(fg.fg_tex);
+        fg.fg_tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                                      SDL_TEXTUREACCESS_TARGET, w, h);
+        if (!fg.fg_tex)
+            return -1;
+        SDL_SetTextureBlendMode(fg.fg_tex, SDL_BLENDMODE_NONE);
+        fg.fg_w = w;
+        fg.fg_h = h;
+    }
+
+    hwgl_lock();
+    if (nr_timing)
+        t0 = av_gettime_relative();
+
+    /* 1. the real frame the generator interpolates from (it keeps the
+     *    previous one itself, so only the current one crosses) and the flow
+     *    field, both rendered by GL into their twins. */
+    {
+        HANDLE objs[3] = { nvfg.col_obj, nvfg.mvec_obj, hwgl.gl_object[sn] };
+
+        if (!hwgl.DXLockObjects(hwgl.gl_device, 3, objs)) {
+            /* Said once: without it the pass just quietly loses every frame
+             * to the warp, which is the hardest kind of failure to find. */
+            static int said;
+            if (!said) {
+                said = 1;
+                av_log(NULL, AV_LOG_WARNING,
+                       "DLSS-FG: interop lock failed (col=%p mvec=%p frame=%p), "
+                       "err %lu\n", nvfg.col_obj, nvfg.mvec_obj,
+                       hwgl.gl_object[sn], GetLastError());
+            }
+            hwgl_unlock();
+            return -1;
+        }
+    }
+    gl.GetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+    gl.GetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
+    gl.GetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    blend   = gl.IsEnabled(GL_BLEND);
+    scissor = gl.IsEnabled(GL_SCISSOR_TEST);
+    gl.Disable(GL_BLEND);
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, nvfg.fbo);
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+    gl.Viewport(0, 0, w, h);
+
+    /* the frame, straight through: identity colour and no tone-map, so what
+     * the generator sees is what the real frames are */
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                            GL_TEXTURE_2D, nvfg.col_gl_tex, 0);
+    gl.BindTexture(GL_TEXTURE_2D, hwgl.gl_tex[sn]);
+    gl.UseProgram(nvfg.out_prog);
+    gl.Uniform2f(nvfg.outsize_loc, (GLfloat)w, (GLfloat)h);
+    gl.Uniform1f(nvfg.sat_loc, 1.0f);
+    gl.Uniform1f(nvfg.hdr_loc, 0.0f);
+    gl.DrawArrays(GL_TRIANGLES, 0, 3);
+
+    /* and the flow field, resolved to full-resolution pixel units */
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                            GL_TEXTURE_2D, nvfg.mvec_gl_tex, 0);
+    gl.BindTexture(GL_TEXTURE_2D, fg.flow_tex[1]);
+    gl.UseProgram(nvfg.mv_prog);
+    gl.Uniform1f(nvfg.grid_loc, (GLfloat)fg.grid);
+    gl.DrawArrays(GL_TRIANGLES, 0, 3);
+
+    gl.BindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
+    gl.BindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+    gl.UseProgram((GLuint)prev_prog);
+    {
+        HANDLE objs[3] = { nvfg.col_obj, nvfg.mvec_obj, hwgl.gl_object[sn] };
+
+        hwgl.DXUnlockObjects(hwgl.gl_device, 3, objs);
+    }
+
+    /* 2. across to the generator's own surfaces, and interpolate. */
+    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)nvfg.col,
+                                     (ID3D11Resource *)nvfg.col_d3d);
+    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)nvfg.mvec,
+                                     (ID3D11Resource *)nvfg.mvec_d3d);
+    if (ngx_fg_run(1, 1) < 0) {
+        if (blend)
+            gl.Enable(GL_BLEND);
+        if (scissor)
+            gl.Enable(GL_SCISSOR_TEST);
+        gl.ActiveTexture(prev_active);
+        hwgl_unlock();
+        nvfg.state = -1;
+        return -1;
+    }
+    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)nvfg.out_d3d,
+                                     (ID3D11Resource *)nvfg.out);
+
+    /* 3. and into fg.fg_tex, where the warp would have left it. */
+    SDL_SetRenderTarget(renderer, fg.fg_tex);
+    SDL_RenderFlush(renderer);
+    if (!hwgl.DXLockObjects(hwgl.gl_device, 1, &nvfg.out_obj)) {
+        static int said;
+        if (!said) {
+            said = 1;
+            av_log(NULL, AV_LOG_WARNING,
+                   "DLSS-FG: result interop lock failed, err %lu\n",
+                   GetLastError());
+        }
+    } else {
+        gl.ActiveTexture(GL_TEXTURE0);
+        gl.BindTexture(GL_TEXTURE_2D, nvfg.out_gl_tex);
+        gl.Viewport(0, 0, w, h);
+        gl.UseProgram(nvfg.out_prog);
+        gl.Uniform2f(nvfg.outsize_loc, (GLfloat)w, (GLfloat)h);
+        gl.Uniform1f(nvfg.sat_loc, sat_amount);
+        gl.Uniform1f(nvfg.hdr_loc, tonemap && hdr_active ? 1.0f : 0.0f);
+        gl.Uniform1f(nvfg.peak_loc, hdr_peak);
+        gl.Uniform1f(nvfg.gain_loc, hdr_gain);
+        gl.DrawArrays(GL_TRIANGLES, 0, 3);
+        gl.BindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+        gl.UseProgram((GLuint)prev_prog);
+        hwgl.DXUnlockObjects(hwgl.gl_device, 1, &nvfg.out_obj);
+    }
+
+    if (blend)
+        gl.Enable(GL_BLEND);
+    if (scissor)
+        gl.Enable(GL_SCISSOR_TEST);
+    gl.ActiveTexture(prev_active);
+    /* Said once, because "is it actually generating?" is otherwise only
+     * answerable by staring at the picture: the engine can be selected, come
+     * up, and still never be reached if the flow pass rejects every pair. */
+    if (!nvfg.ran) {
+        nvfg.ran = 1;
+        av_log(NULL, AV_LOG_INFO, "DLSS-FG: first generated frame\n");
+    }
+    if (nr_timing) {
+        nv_time += av_gettime_relative() - t0;
+        if (++nv_time_n == 100) {
+            av_log(NULL, AV_LOG_INFO,
+                   "DLSS-FG: %.2f ms per generated frame\n", nv_time / 100000.0);
+            nv_time_n = 0;
+            nv_time = 0;
+        }
+    }
+    hwgl_unlock();
+    return 0;
+}
+
 static int fg_warp(SDL_Renderer *renderer, int sp, int sn, float phase,
                    int ow, int oh, int tonemap)
 {
@@ -3706,6 +4086,39 @@ static int fg_warp(SDL_Renderer *renderer, int sp, int sn, float phase,
 int fsr_fg_available(void)
 {
     return fg.state == 1;
+}
+
+/* ---- DLSS frame generation: the setting ---- */
+
+/* Switching it off leaves the surfaces allocated: they are reclaimed on the
+ * next size change or at teardown, and freeing them here would mean taking
+ * the device lock and a current GL context on the event thread for no gain. */
+void fsr_fg_nv_set(int on)
+{
+    fsr_nvfg = !!on;
+}
+
+int fsr_fg_nv_active(void)
+{
+    return fsr_nvfg && nvfg.state == 1 && ngx_fg_available();
+}
+
+/* Reported before anything has been tried, so the menu can grey the item out
+ * rather than offer a toggle that silently does nothing: the generator needs
+ * the same Blackwell GPU and forwarder the neural-rendering model does, plus
+ * nvngx_dlssg.dll of its own. */
+int fsr_fg_nv_possible(void)
+{
+    /* The NR device is part of the answer: without it ngx_fg_init() cannot
+     * get a D3D12 device, so offering the engine would be offering a silent
+     * fall back to the warp. */
+    return nvfg.state >= 0 && hwgl.state == 1 && ngx_nr_device_ready();
+}
+
+/* DLSS-G carries temporal state exactly as the NR model does. */
+void fsr_fg_nv_reset(void)
+{
+    ngx_fg_reset_history();
 }
 
 /* Everything a generated frame needs except the warp and draw: OF input
@@ -3981,7 +4394,7 @@ static int rife_fg_draw(SDL_Renderer *renderer, int sp, int sn,
 int fsr_fg_draw(SDL_Renderer *renderer, AVFrame *prev, AVFrame *next,
                 const SDL_Rect *rect, int fsr_on, float sharpness, float phase)
 {
-    int sp, sn, engaged;
+    int sp, sn, engaged, nv, gw, gh;
 
     phase = phase < 0.05f ? 0.05f : phase > 0.95f ? 0.95f : phase;
 
@@ -3994,17 +4407,42 @@ int fsr_fg_draw(SDL_Renderer *renderer, AVFrame *prev, AVFrame *next,
         return 1;
 
     engaged = fsr_on && (rect->w > fg.w || rect->h > fg.h);
+    /* DLSS-G gives one frame per pair, the midpoint, at the frame's own size.
+     * A multiplier above 2x asks for other phases, which it cannot produce,
+     * so those pairs fall through to the warp. */
+    nv = fsr_nvfg && nvfg.state >= 0 && fabsf(phase - 0.5f) <= 0.1f;
+
+    /* Without upscaling the warp shades straight at the display size, which
+     * is much cheaper for a high-resolution source. DLSS-G has no such
+     * choice - its surfaces are the frame's size - so it always generates
+     * natively and lets the present scale. */
+    gw = (engaged || nv) ? fg.w : rect->w;
+    gh = (engaged || nv) ? fg.h : rect->h;
+
+    /* Before generating: ensure_textures can resize the intermediate targets,
+     * and the generators leave the render target pointing at fg.fg_tex. */
+    if (engaged && ensure_textures(renderer, fg.w, fg.h, rect->w, rect->h) < 0)
+        return 0;
+
+    if (nv && fg_nv_frame(renderer, sn, gw, gh, !engaged) < 0) {
+        /* fg_nv_frame has already switched itself off, so this pair and every
+         * later one take the warp. */
+        av_log(NULL, AV_LOG_VERBOSE, "DLSS-FG: falling back to the warp\n");
+        nv = 0;
+        gw = engaged ? fg.w : rect->w;
+        gh = engaged ? fg.h : rect->h;
+    }
+    if (!nv && fg_warp(renderer, sp, sn, phase, gw, gh, !engaged) < 0) {
+        av_log(NULL, AV_LOG_VERBOSE, "FG: warp failed\n");
+        return 0;
+    }
+
     if (engaged) {
-        /* FSR path: warp at native size, then EASU+RCAS up to the target. */
+        /* FSR path: the frame was generated at native size, so EASU+RCAS take
+         * it up to the target - and tone-map at the end, which is why the
+         * generator was told to leave PQ alone. */
         GLfloat con0[4];
 
-        if (ensure_textures(renderer, fg.w, fg.h, rect->w, rect->h) < 0)
-            return 0;
-        /* keep PQ through the warp; RCAS tone-maps at the end */
-        if (fg_warp(renderer, sp, sn, phase, fg.w, fg.h, 0) < 0) {
-            av_log(NULL, AV_LOG_VERBOSE, "FG: warp failed\n");
-            return 0;
-        }
         con0[0] = (GLfloat)fg.w / rect->w;
         con0[1] = (GLfloat)fg.h / rect->h;
         con0[2] = 0.5f * con0[0] - 0.5f;
@@ -4020,13 +4458,8 @@ int fsr_fg_draw(SDL_Renderer *renderer, AVFrame *prev, AVFrame *next,
         return 1;
     }
 
-    /* No upscaling: warp straight at the display size (much cheaper than
-     * shading at native size for high-resolution sources) and present the
-     * warp target directly (tone-mapping HDR inline). */
-    if (fg_warp(renderer, sp, sn, phase, rect->w, rect->h, 1) < 0) {
-        av_log(NULL, AV_LOG_VERBOSE, "FG: warp failed\n");
-        return 0;
-    }
+    /* No upscaling: present the generated frame directly (it has already been
+     * tone-mapped inline). */
     SDL_SetRenderTarget(renderer, NULL);
     SDL_RenderCopy(renderer, fg.fg_tex, NULL, rect);
     return 1;
@@ -4092,6 +4525,10 @@ float fsr_nr_strength(void)            { return 0.0f; }
 void  fsr_nr_set_colour(float v)       { (void)v; }
 float fsr_nr_colour(void)              { return 0.0f; }
 void  fsr_nr_reset(void)               { }
+void  fsr_fg_nv_set(int on)            { (void)on; }
+int   fsr_fg_nv_active(void)           { return 0; }
+int   fsr_fg_nv_possible(void)         { return 0; }
+void  fsr_fg_nv_reset(void)            { }
 
 void  fsr_vsr_set(int on)              { (void)on; }
 void  fsr_vsr_set_scale(int s)         { (void)s; }

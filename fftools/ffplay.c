@@ -433,6 +433,12 @@ static float saturation = 1.0f;   /* colour intensity, 1 = untouched */
 static int vsr_scale = 2;          /* how far the model upscales, 2 to 4; what
                                     * a source actually gets is capped so the
                                     * processor stays within 4K */
+static int dlss_fg = 0;            /* FG engine: DLSS-G instead of the warp or
+                                    * RIFE. Needs what DLSS-NR needs plus
+                                    * nvngx_dlssg.dll, and only makes the
+                                    * midpoint of a pair, so 3X/4X still warp
+                                    * the other phases. Remembered in
+                                    * ffplay.ini. */
 static int fg_debug = 0;           /* 'i': top-left red marker that blinks only on
                                     * a genuinely interpolated frame (see below) */
 static int fg_rife_pref = 0;       /* persisted RIFE/FLOW choice; only the 'r'
@@ -1609,6 +1615,8 @@ static void load_settings(void)
             fsr_fg = !!v;
         else if (sscanf(line, "fg_rife=%d", &v) == 1)
             fg_rife_pref = fsr_rife = !!v;
+        else if (sscanf(line, "dlss_fg=%d", &v) == 1)
+            dlss_fg = !!v;
         else if (sscanf(line, "video_vis=%d", &v) == 1)
             video_vis = !!v;
         else if (sscanf(line, "dlss_nr=%d", &v) == 1 && v >= -1 && v <= 1)
@@ -1657,6 +1665,7 @@ static void save_settings(VideoState *is)
     fprintf(f, "fsr=%d\n", fsr != 0);
     fprintf(f, "fsr_fg=%d\n", !!fsr_fg);
     fprintf(f, "fg_rife=%d\n", fg_rife_pref);
+    fprintf(f, "dlss_fg=%d\n", dlss_fg);
     fprintf(f, "video_vis=%d\n", video_vis);
     fprintf(f, "vsr=%d\n", vsr);
     fprintf(f, "vsr_scale=%d\n", vsr_scale);
@@ -1792,6 +1801,7 @@ static void status_hud_update(int fps)
             /* name the engine: RIFE only takes over for sources small enough
              * to fit the time budget, so a 4K file still reads FLOW here */
             snprintf(fg_state, sizeof(fg_state), "%s %dX",
+                     fsr_fg_nv_active() ? "DLSS" :
                      fsr_rife_active(hud_src_w, hud_src_h) ? "RIFE" : "FLOW",
                      av_clip(fg_mult, 2, 4));
         else
@@ -2113,6 +2123,35 @@ static void apply_dlss_nr(int on)
         fsr_toast_show(renderer, dlss_nr ? "DLSS ON" : "DLSS OFF");
     if (show_fps)
         status_hud_update(-1);
+}
+
+/* The single place the frame-generation engine changes, so the 'r' cycle and
+ * the three menu items cannot drift apart. 0 = the optical-flow warp,
+ * 1 = RIFE, 2 = DLSS-G. Asking for DLSS-G where it cannot run falls back to
+ * the warp rather than leaving frame generation silently doing nothing. */
+static void apply_fg_engine(int engine)
+{
+    static const char *const names[3]  = { "optical flow", "RIFE", "DLSS-G" };
+    static const char *const toasts[3] = { "FG FLOW", "FG RIFE", "FG DLSS" };
+
+    if (engine == 2 && !fsr_fg_nv_possible())
+        engine = 0;
+    if (engine < 0 || engine > 2)
+        engine = 0;
+    dlss_fg  = engine == 2;
+    fsr_rife = engine == 1;
+    /* Only a deliberate pick is remembered, and this is the only path that
+     * makes one - see fg_rife_pref. */
+    fg_rife_pref = fsr_rife;
+    fsr_rife_set(fsr_rife);
+    fsr_fg_nv_set(dlss_fg);
+    av_log(NULL, AV_LOG_INFO, "Frame generation: %s\n", names[engine]);
+    if (renderer)
+        fsr_toast_show(renderer,
+                       engine == 1 && !rife_booted ? "FG RIFE (restart)"
+                                                   : toasts[engine]);
+    if (show_fps)
+        status_hud_update(-1);   /* reflect the switch right away */
 }
 
 /* Draw the on-screen controls with the current position/duration. */
@@ -2536,6 +2575,7 @@ static void stream_seek(VideoState *is, int64_t pos, int64_t rel, int by_bytes)
         /* The neural-rendering model carries temporal history; landing
          * somewhere else in the film must not be blended against it. */
         fsr_nr_reset();
+        fsr_fg_nv_reset();
         SDL_CondSignal(is->continue_read_thread);
     }
 }
@@ -5864,6 +5904,8 @@ static void fill_menu_state(VideoState *is, UIMenuState *st,
     st->fg         = fsr_fg;
     st->fg_mult    = fg_mult;
     st->fg_rife    = fsr_rife;
+    st->fg_dlss    = dlss_fg;
+    st->fg_dlss_ok = fsr_fg_nv_possible();
     st->fg_debug   = fg_debug;
     st->lada       = lada_active() && !lada_is_jasna();
     st->jasna      = lada_active() && lada_is_jasna();
@@ -5920,8 +5962,15 @@ static int handle_ui_event(VideoState *cur_stream, const SDL_Event *event)
         case UI_MENU_SHARP_UP:    sym = SDLK_EQUALS; break;
         case UI_MENU_SHARP_DOWN:  sym = SDLK_MINUS;  break;
         case UI_MENU_FG_DEBUG:    sym = SDLK_i;      break;
-        case UI_MENU_FG_FLOW:     if (fsr_rife)  sym = SDLK_r; break;
-        case UI_MENU_FG_RIFE:     if (!fsr_rife) sym = SDLK_r; break;
+        /* Three engines now, so the menu sets the one that was picked
+         * instead of replaying 'r': a cycle would need two presses to get
+         * from the warp to DLSS. */
+        case UI_MENU_FG_FLOW:
+        case UI_MENU_FG_RIFE:
+        case UI_MENU_FG_DLSS:
+            apply_fg_engine(cmd == UI_MENU_FG_RIFE ? 1 :
+                            cmd == UI_MENU_FG_DLSS ? 2 : 0);
+            break;
         case UI_MENU_VSR:         sym = SDLK_u;      break;
         case UI_MENU_VR360:       sym = SDLK_z;      break;
         /* No hotkey of its own: it is a three-way pick, not a toggle. */
@@ -6290,18 +6339,15 @@ static void event_loop(VideoState *cur_stream)
                 cur_stream->force_refresh = 1;
                 break;
             case SDLK_r:
-                /* A/B the two frame-generation engines on the same scene. */
-                fsr_rife = !fsr_rife;
-                fg_rife_pref = fsr_rife;   /* remember this pick for next launch */
-                fsr_rife_set(fsr_rife);
-                av_log(NULL, AV_LOG_INFO, "Frame generation: %s\n",
-                       fsr_rife ? "RIFE" : "optical flow");
-                if (renderer)
-                    fsr_toast_show(renderer,
-                                   fsr_rife && !rife_booted ? "FG RIFE (restart)" :
-                                   fsr_rife ? "FG RIFE" : "FG FLOW");
-                if (show_fps)
-                    status_hud_update(-1);   /* reflect the switch right away */
+                /* A/B the frame-generation engines on the same scene. DLSS-G
+                 * joins the cycle only when it could actually run, so the key
+                 * never parks on an engine that would do nothing. */
+                {
+                    int n = fsr_fg_nv_possible() ? 3 : 2;
+                    int cur = dlss_fg ? 2 : fsr_rife ? 1 : 0;
+
+                    apply_fg_engine((cur + 1) % n);
+                }
                 cur_stream->force_refresh = 1;
                 break;
             case SDLK_u:
@@ -6899,6 +6945,7 @@ static const OptionDef options[] = {
     { "fsr_denoise",        OPT_TYPE_BOOL,  OPT_EXPERT, { &fsr_denoise }, "reduce FSR sharpening of noise and film grain; toggle at runtime with 'd'" },
     { "hdr_brightness",     OPT_TYPE_INT,   OPT_EXPERT, { &hdr_bright }, "brightness of HDR sources tone-mapped to SDR, percent: 0 = BT.2446-A as specified, 100 (default) exposes HDR diffuse white to SDR white like a studio SDR grade, up to 200; adjust at runtime with 'h'/'H'", "percent" },
     { "fsr_fg",             OPT_TYPE_BOOL,  OPT_EXPERT, { &fsr_fg }, "frame generation via NVIDIA hardware optical flow, on by default (-nofsr_fg disables); toggle at runtime with 'g' (remembered across runs)" },
+    { "dlss_fg",            OPT_TYPE_BOOL,  OPT_EXPERT, { &dlss_fg }, "generate the in-between frames with DLSS-G (NVIDIA frame generation) instead of the block-grid optical-flow warp. It reuses the flow field this player already computes as its motion vectors, so there is nothing extra to set up beyond nvngx_dlssg.dll beside ffplay.exe, on top of what -dlss_nr needs (RTX 50 series, hardware decoding). Only the midpoint of a frame pair comes from it, so 3X/4X still warps the other phases; cycle the engines at runtime with 'r' (remembered across runs)" },
     { "rife",               OPT_TYPE_BOOL,  OPT_EXPERT, { &fsr_rife }, "start with RIFE (per-pixel, ncnn+Vulkan) as the frame-generation engine instead of the block-grid optical flow; off by default (optical flow), remembered per session; RIFE still loads so 'r' toggles it at runtime" },
     { "fg_mult",            OPT_TYPE_INT,   OPT_EXPERT, { &fg_mult }, "frame generation factor: 2, 3 or 4 (source x2/x3/x4, capped by display refresh); pick at runtime from the right-click menu", "N" },
     { "lada",               OPT_TYPE_BOOL,           0, { &lada }, "real-time mosaic (JAV) restoration via the lada sidecar; off by default, toggle at runtime with 'L'" },
@@ -7189,6 +7236,7 @@ int main(int argc, char **argv)
             /* RIFE loads lazily on the first generated frame; if its model or
              * Vulkan is missing the optical-flow warp just keeps being used. */
             fsr_rife_set(fsr_rife);
+            fsr_fg_nv_set(dlss_fg);
             /* Neural rendering comes up with the first hardware frame, so
              * this only records the preference. */
             fsr_nr_set_strength(DLSS_NR_STRENGTH / 100.0f);

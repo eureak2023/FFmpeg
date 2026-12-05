@@ -119,6 +119,9 @@ static struct {
 
 FFNRTune *ngx_nr_tune(void)   { return &nr.tune; }
 int  ngx_nr_available(void)   { return nr.state == 1 && nr.feature != NULL; }
+/* The D3D12 device, queue and cross-API fence are up - which is what the
+ * frame generator needs from here, whether or not the NR model is sized. */
+int  ngx_nr_device_ready(void) { return nr.state == 1; }
 void ngx_nr_reset_history(void) { nr.tune.reset = 1; }
 
 /* ---- the forwarder DLL ---- */
@@ -202,13 +205,15 @@ static HMODULE nr_load_shim(void)
 /* nvngx_dlssnr.dll is 165 MB of driver blob, so it is not embedded: it sits
  * beside the executable, or in ../bin next to it (where this repo keeps the
  * other vendored runtime pieces), or wherever FFPLAY_DLSSNR_DLL points. */
-static int nr_find_snippet(wchar_t *out, size_t out_len)
+/* Beside the executable, then in ../bin, with an environment override in
+ * front of both. Shared by the two snippets - they live in the same place. */
+static int ngx_find_snippet(const wchar_t *dll, const wchar_t *env,
+                            wchar_t *out, size_t out_len)
 {
-    static const wchar_t dll[] = L"nvngx_dlssnr.dll";
     wchar_t exe[MAX_PATH], *slash;
     DWORD n;
 
-    n = GetEnvironmentVariableW(L"FFPLAY_DLSSNR_DLL", out, (DWORD)out_len);
+    n = GetEnvironmentVariableW(env, out, (DWORD)out_len);
     if (n && n < out_len)
         return GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES ? 0 : -1;
 
@@ -255,8 +260,8 @@ static void nr_cpu_wait(UINT64 value)
         WaitForSingleObject(nr.fence_event, 2000);
 }
 
-static void nr_barrier(ID3D12Resource *r, D3D12_RESOURCE_STATES from,
-                       D3D12_RESOURCE_STATES to)
+static void ngx_barrier(ID3D12GraphicsCommandList *list, ID3D12Resource *r,
+                        D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
 {
     D3D12_RESOURCE_BARRIER b = { 0 };
 
@@ -266,7 +271,13 @@ static void nr_barrier(ID3D12Resource *r, D3D12_RESOURCE_STATES from,
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     b.Transition.StateBefore = from;
     b.Transition.StateAfter  = to;
-    ID3D12GraphicsCommandList_ResourceBarrier(nr.list, 1, &b);
+    ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
+}
+
+static void nr_barrier(ID3D12Resource *r, D3D12_RESOURCE_STATES from,
+                       D3D12_RESOURCE_STATES to)
+{
+    ngx_barrier(nr.list, r, from, to);
 }
 
 /* ---- setup ---- */
@@ -287,6 +298,8 @@ void ngx_nr_free_size(void)
     nr.w = nr.h = 0;
 }
 
+/* Create a D3D11 texture's shared handle and open it on the D3D12 device, so
+ * both APIs address the same memory. Used for every surface that crosses. */
 static int nr_open_shared(ID3D11Texture2D *tex, HANDLE *share,
                           ID3D12Resource **out)
 {
@@ -358,7 +371,8 @@ int ngx_nr_init(ID3D11Device *dev, ID3D11DeviceContext *ctx)
     nr.dev = dev;
     nr.ctx = ctx;
 
-    if (nr_find_snippet(snippet, MAX_PATH) < 0) {
+    if (ngx_find_snippet(L"nvngx_dlssnr.dll", L"FFPLAY_DLSSNR_DLL",
+                         snippet, MAX_PATH) < 0) {
         av_log(NULL, AV_LOG_INFO,
                "DLSS-NR: nvngx_dlssnr.dll not found beside ffplay.exe; "
                "neural rendering off\n");
@@ -603,8 +617,364 @@ int ngx_nr_run(void)
     return 0;
 }
 
+/* ---- frame generation (DLSS-G) ---------------------------------------------
+ *
+ * A second NGX feature on the same D3D12 device, replacing the warp shader at
+ * the end of the optical-flow path: the flow field stays ours, the frame in
+ * between the two real ones becomes DLSS-G's. See the long note above
+ * ffg_evaluate in ffplay_ngxshim.c for the parameter contract and the measured
+ * motion-vector convention.
+ *
+ * Three surfaces cross between the APIs, and none of them can be a texture GL
+ * has registered - the share flags and the GL interop are mutually exclusive
+ * (the same wall nr_gl_setup hit). So all of them are created here, shareable,
+ * and the player keeps ordinary GL twins it moves across with CopyResource.
+ * That is one full-frame copy in for the colour, one in for the flow and one
+ * out for the result. */
+
+static struct {
+    int state;                  /* 0 = untried, 1 = ready, -1 = unavailable */
+
+    PFN_ffg_load     f_load;
+    PFN_ffg_init     f_init;
+    PFN_ffg_create   f_create;
+    PFN_ffg_evaluate f_evaluate;
+    PFN_ffg_release  f_release;
+    PFN_ffg_shutdown f_shutdown;
+
+    /* Its own allocators and list: a generated frame is recorded while the
+     * neural-rendering pass for the same real frame may still be in flight. */
+    ID3D12CommandAllocator    *alloc[NR_FRAMES];
+    ID3D12GraphicsCommandList *list;
+    UINT64                     alloc_val[NR_FRAMES];
+    int                        frame;
+
+    ID3D11Texture2D *col_tex, *mvec_tex, *out_tex, *depth_tex;
+    ID3D12Resource  *col12, *mvec12, *out12, *depth12;
+    HANDLE           col_share, mvec_share, out_share, depth_share;
+    void            *feature;
+    int              w, h, hdr, reset;
+    unsigned long long frame_id;
+} fg;
+
+int  ngx_fg_available(void)     { return fg.state == 1 && fg.feature != NULL; }
+void ngx_fg_reset_history(void) { fg.reset = 1; }
+
+void ngx_fg_free_size(void)
+{
+    if (fg.feature) {
+        nr_cpu_wait(nr.fence_val);
+        fg.f_release(fg.feature);
+        fg.feature = NULL;
+    }
+    if (fg.col12)   { ID3D12Resource_Release(fg.col12);   fg.col12   = NULL; }
+    if (fg.mvec12)  { ID3D12Resource_Release(fg.mvec12);  fg.mvec12  = NULL; }
+    if (fg.out12)   { ID3D12Resource_Release(fg.out12);   fg.out12   = NULL; }
+    if (fg.depth12) { ID3D12Resource_Release(fg.depth12); fg.depth12 = NULL; }
+    if (fg.col_share)   { CloseHandle(fg.col_share);   fg.col_share   = NULL; }
+    if (fg.mvec_share)  { CloseHandle(fg.mvec_share);  fg.mvec_share  = NULL; }
+    if (fg.out_share)   { CloseHandle(fg.out_share);   fg.out_share   = NULL; }
+    if (fg.depth_share) { CloseHandle(fg.depth_share); fg.depth_share = NULL; }
+    if (fg.col_tex)   { ID3D11Texture2D_Release(fg.col_tex);   fg.col_tex   = NULL; }
+    if (fg.mvec_tex)  { ID3D11Texture2D_Release(fg.mvec_tex);  fg.mvec_tex  = NULL; }
+    if (fg.out_tex)   { ID3D11Texture2D_Release(fg.out_tex);   fg.out_tex   = NULL; }
+    if (fg.depth_tex) { ID3D11Texture2D_Release(fg.depth_tex); fg.depth_tex = NULL; }
+    fg.w = fg.h = 0;
+}
+
+int ngx_fg_init(void)
+{
+    wchar_t snippet[MAX_PATH], data[MAX_PATH], *slash;
+    unsigned res;
+
+    if (fg.state)
+        return fg.state == 1 ? 0 : -1;
+    /* Shares the whole D3D12 side with neural rendering, so that has to be up
+     * first - the device, the queue and the cross-API fence are all nr's.
+     * Which means DLSS-G currently rides on -dlss_nr: ngx_nr_init() loads the
+     * neural-rendering snippet before it builds the device, so there is no
+     * way to have one without the other yet. Splitting the two would mean
+     * reordering that init path; until then this says so out loud rather than
+     * letting the generator look broken. */
+    if (nr.state != 1 || !nr.shim) {
+        av_log(NULL, AV_LOG_WARNING,
+               "DLSS-FG: needs the DLSS-NR device, which is not up "
+               "(it is off, or the frame is above its size limit)\n");
+        fg.state = -1;
+        return -1;
+    }
+
+    fg.f_load     = (PFN_ffg_load)    (void *)GetProcAddress(nr.shim, "ffg_load");
+    fg.f_init     = (PFN_ffg_init)    (void *)GetProcAddress(nr.shim, "ffg_init");
+    fg.f_create   = (PFN_ffg_create)  (void *)GetProcAddress(nr.shim, "ffg_create");
+    fg.f_evaluate = (PFN_ffg_evaluate)(void *)GetProcAddress(nr.shim, "ffg_evaluate");
+    fg.f_release  = (PFN_ffg_release) (void *)GetProcAddress(nr.shim, "ffg_release");
+    fg.f_shutdown = (PFN_ffg_shutdown)(void *)GetProcAddress(nr.shim, "ffg_shutdown");
+    if (!fg.f_load || !fg.f_init || !fg.f_create || !fg.f_evaluate) {
+        av_log(NULL, AV_LOG_WARNING, "DLSS-FG: forwarder is missing its exports\n");
+        fg.state = -1;
+        return -1;
+    }
+
+    if (ngx_find_snippet(L"nvngx_dlssg.dll", L"FFPLAY_DLSSG_DLL",
+                         snippet, MAX_PATH) < 0) {
+        av_log(NULL, AV_LOG_INFO,
+               "DLSS-FG: nvngx_dlssg.dll not found beside ffplay.exe; "
+               "DLSS frame generation off\n");
+        fg.state = -1;
+        return -1;
+    }
+    if (fg.f_load(snippet) < 0) {
+        av_log(NULL, AV_LOG_WARNING, "DLSS-FG: %ls would not load\n", snippet);
+        fg.state = -1;
+        return -1;
+    }
+
+    /* The snippet writes its logs and caches next to the DLL it was given. */
+    wcscpy(data, snippet);
+    slash = wcsrchr(data, L'\\');
+    if (slash)
+        *slash = 0;
+    else
+        wcscpy(data, L".");
+
+    res = fg.f_init(nr.dev12, data);
+    if (res != NGX_OK) {
+        av_log(NULL, AV_LOG_WARNING, "DLSS-FG: NGX init failed (0x%X)\n", res);
+        fg.state = -1;
+        return -1;
+    }
+
+    for (int i = 0; i < NR_FRAMES; i++) {
+        if (FAILED(ID3D12Device_CreateCommandAllocator(nr.dev12,
+                D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator,
+                (void **)&fg.alloc[i]))) {
+            av_log(NULL, AV_LOG_WARNING, "DLSS-FG: command allocator failed\n");
+            fg.state = -1;
+            return -1;
+        }
+    }
+    if (FAILED(ID3D12Device_CreateCommandList(nr.dev12, 0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT, fg.alloc[0], NULL,
+            &IID_ID3D12GraphicsCommandList, (void **)&fg.list))) {
+        av_log(NULL, AV_LOG_WARNING, "DLSS-FG: command list failed\n");
+        fg.state = -1;
+        return -1;
+    }
+    ID3D12GraphicsCommandList_Close(fg.list);
+
+    fg.state = 1;
+    fg.reset = 1;
+    av_log(NULL, AV_LOG_INFO, "DLSS-FG: frame generation ready (%ls)\n", snippet);
+    return 0;
+}
+
+/* One shareable texture, plus its D3D12 alias. */
+static int fg_make_shared(int w, int h, DXGI_FORMAT fmt, UINT bind,
+                          const void *init, UINT init_pitch,
+                          ID3D11Texture2D **tex, HANDLE *share,
+                          ID3D12Resource **res12)
+{
+    D3D11_TEXTURE2D_DESC td = { 0 };
+    D3D11_SUBRESOURCE_DATA sd = { 0 };
+
+    td.Width            = w;
+    td.Height           = h;
+    td.MipLevels        = 1;
+    td.ArraySize        = 1;
+    td.Format           = fmt;
+    td.SampleDesc.Count = 1;
+    td.Usage            = D3D11_USAGE_DEFAULT;
+    td.BindFlags        = bind;
+    td.MiscFlags        = D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
+                          D3D11_RESOURCE_MISC_SHARED;
+    sd.pSysMem     = init;
+    sd.SysMemPitch = init_pitch;
+    if (FAILED(ID3D11Device_CreateTexture2D(nr.dev, &td, init ? &sd : NULL, tex)))
+        return -1;
+    return nr_open_shared(*tex, share, res12);
+}
+
+int ngx_fg_ensure(int w, int h, int hdr, ID3D11Texture2D **colour_tex,
+                  ID3D11Texture2D **mvec_tex, ID3D11Texture2D **out_tex)
+{
+    unsigned res;
+    void *zero;
+    int ok;
+
+    if (fg.state != 1)
+        return -1;
+    if (fg.feature && fg.w == w && fg.h == h && fg.hdr == hdr)
+        goto done;
+    ngx_fg_free_size();
+
+    /* R8G8B8A8 rather than the player's BGRA, and the output bound as an
+     * unordered-access view: the generator writes it through a UAV, and
+     * B8G8R8A8 cannot be one - exactly the wall the neural-rendering output
+     * hit. Without the bind flag the D3D12 alias comes out with no
+     * ALLOW_UNORDERED_ACCESS and Evaluate answers InvalidParameter. The
+     * format must also match the backbuffer's, so the colour surface changes
+     * with it; the channel order is sorted out by the GL pass that fills it
+     * (a BGRA->RGBA CopyResource would be a cross-family copy, which D3D11
+     * silently drops). */
+    if (fg_make_shared(w, h, DXGI_FORMAT_R8G8B8A8_UNORM,
+                       D3D11_BIND_SHADER_RESOURCE, NULL, 0,
+                       &fg.col_tex, &fg.col_share, &fg.col12) < 0 ||
+        fg_make_shared(w, h, DXGI_FORMAT_R8G8B8A8_UNORM,
+                       D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+                       NULL, 0, &fg.out_tex, &fg.out_share, &fg.out12) < 0 ||
+        fg_make_shared(w, h, DXGI_FORMAT_R16G16_FLOAT,
+                       D3D11_BIND_SHADER_RESOURCE, NULL, 0,
+                       &fg.mvec_tex, &fg.mvec_share, &fg.mvec12) < 0) {
+        av_log(NULL, AV_LOG_WARNING, "DLSS-FG: shared surfaces failed\n");
+        goto fail;
+    }
+
+    /* Depth is read but means nothing here, so it is created once, filled
+     * with zeroes, and never touched again. */
+    zero = av_calloc((size_t)w * h, 4);
+    if (!zero)
+        goto fail;
+    ok = fg_make_shared(w, h, DXGI_FORMAT_R32_FLOAT,
+                        D3D11_BIND_SHADER_RESOURCE, zero, (UINT)w * 4,
+                        &fg.depth_tex, &fg.depth_share, &fg.depth12) == 0;
+    av_free(zero);
+    if (!ok) {
+        av_log(NULL, AV_LOG_WARNING, "DLSS-FG: depth surface failed\n");
+        goto fail;
+    }
+
+    /* CreateFeature records setup work, so it needs an open list and a
+     * submission of its own before the first evaluate. */
+    nr_cpu_wait(fg.alloc_val[0]);
+    ID3D12CommandAllocator_Reset(fg.alloc[0]);
+    ID3D12GraphicsCommandList_Reset(fg.list, fg.alloc[0], NULL);
+    res = fg.f_create(fg.list, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 1, &fg.feature);
+    ID3D12GraphicsCommandList_Close(fg.list);
+    if (res != NGX_OK || !fg.feature) {
+        av_log(NULL, AV_LOG_WARNING,
+               "DLSS-FG: CreateFeature failed (0x%X) at %dx%d\n", res, w, h);
+        fg.feature = NULL;
+        goto fail;
+    }
+    ID3D12CommandQueue_ExecuteCommandLists(nr.queue, 1,
+                                           (ID3D12CommandList *const *)&fg.list);
+    ID3D12CommandQueue_Signal(nr.queue, nr.fence12, ++nr.fence_val);
+    fg.alloc_val[0] = nr.fence_val;
+    nr_cpu_wait(nr.fence_val);
+
+    fg.w = w;
+    fg.h = h;
+    fg.hdr = hdr;
+    fg.frame = 0;
+    fg.frame_id = 0;
+    fg.reset = 1;
+    av_log(NULL, AV_LOG_INFO, "DLSS-FG: generator up at %dx%d\n", w, h);
+
+done:
+    *colour_tex = fg.col_tex;
+    *mvec_tex   = fg.mvec_tex;
+    *out_tex    = fg.out_tex;
+    return 0;
+
+fail:
+    ngx_fg_free_size();
+    return -1;
+}
+
+int ngx_fg_run(int index, int count)
+{
+    int slot = fg.frame % NR_FRAMES;
+    FFFGFrame f = { 0 };
+    unsigned res;
+
+    if (fg.state != 1 || !fg.feature)
+        return -1;
+
+    /* The copies that filled the colour and flow surfaces are D3D11 work and
+     * must land before the generator reads them. */
+    nr_signal_d3d11();
+    ID3D12CommandQueue_Wait(nr.queue, nr.fence12, nr.fence_val);
+
+    nr_cpu_wait(fg.alloc_val[slot]);
+    ID3D12CommandAllocator_Reset(fg.alloc[slot]);
+    ID3D12GraphicsCommandList_Reset(fg.list, fg.alloc[slot], NULL);
+
+    /* Shared resources sit in COMMON whenever the other API might touch them,
+     * so each frame transitions in and straight back out. */
+    ngx_barrier(fg.list, fg.col12,   D3D12_RESOURCE_STATE_COMMON,
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ngx_barrier(fg.list, fg.mvec12,  D3D12_RESOURCE_STATE_COMMON,
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ngx_barrier(fg.list, fg.depth12, D3D12_RESOURCE_STATE_COMMON,
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ngx_barrier(fg.list, fg.out12,   D3D12_RESOURCE_STATE_COMMON,
+                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    f.backbuffer  = fg.col12;
+    f.mvecs       = fg.mvec12;
+    f.depth       = fg.depth12;
+    f.output      = fg.out12;
+    f.width       = fg.w;
+    f.height      = fg.h;
+    /* One id per real frame: the generated ones in between share it, which is
+     * how the snippet tells a 3x apart from three separate 2x pairs. */
+    f.frame_id    = fg.frame_id;
+    f.reset       = fg.reset;
+    f.multi_count = count < 1 ? 1 : count;
+    f.multi_index = index < 1 ? 1 : index;
+    f.hdr         = fg.hdr;
+    res = fg.f_evaluate(fg.list, fg.feature, &f);
+
+    ngx_barrier(fg.list, fg.col12,   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                         D3D12_RESOURCE_STATE_COMMON);
+    ngx_barrier(fg.list, fg.mvec12,  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                         D3D12_RESOURCE_STATE_COMMON);
+    ngx_barrier(fg.list, fg.depth12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                         D3D12_RESOURCE_STATE_COMMON);
+    ngx_barrier(fg.list, fg.out12,   D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                         D3D12_RESOURCE_STATE_COMMON);
+    ID3D12GraphicsCommandList_Close(fg.list);
+
+    if (res != NGX_OK) {
+        av_log(NULL, AV_LOG_WARNING,
+               "DLSS-FG: evaluate failed (0x%X); DLSS frame generation off\n", res);
+        ngx_fg_free_size();
+        return -1;
+    }
+
+    ID3D12CommandQueue_ExecuteCommandLists(nr.queue, 1,
+                                           (ID3D12CommandList *const *)&fg.list);
+    ID3D12CommandQueue_Signal(nr.queue, nr.fence12, ++nr.fence_val);
+    fg.alloc_val[slot] = nr.fence_val;
+    fg.frame++;
+    if (f.multi_index >= f.multi_count)
+        fg.frame_id++;
+
+    /* Hand back to D3D11, and through it to GL. */
+    nr_wait_d3d11(nr.fence_val);
+    fg.reset = 0;
+    return 0;
+}
+
+void ngx_fg_uninit(void)
+{
+    ngx_fg_free_size();
+    if (fg.list) { ID3D12GraphicsCommandList_Release(fg.list); fg.list = NULL; }
+    for (int i = 0; i < NR_FRAMES; i++)
+        if (fg.alloc[i]) {
+            ID3D12CommandAllocator_Release(fg.alloc[i]);
+            fg.alloc[i] = NULL;
+        }
+    if (fg.f_shutdown && fg.state == 1)
+        fg.f_shutdown();
+    fg.state = 0;
+}
+
 void ngx_nr_uninit(void)
 {
+    /* Frame generation lives on this device, so it goes first. */
+    ngx_fg_uninit();
     ngx_nr_free_size();
     if (nr.f_shutdown && nr.state == 1)
         nr.f_shutdown();
@@ -640,7 +1010,19 @@ int  ngx_nr_run(void)            { return -1; }
 FFNRTune *ngx_nr_tune(void)      { return &nr_tune_stub; }
 void ngx_nr_reset_history(void)  { }
 int  ngx_nr_available(void)      { return 0; }
+int  ngx_nr_device_ready(void)   { return 0; }
 void ngx_nr_free_size(void)      { }
 void ngx_nr_uninit(void)         { }
+int  ngx_fg_init(void)           { return -1; }
+int  ngx_fg_ensure(int w, int h, int hdr, struct ID3D11Texture2D **colour_tex,
+                   struct ID3D11Texture2D **mvec_tex,
+                   struct ID3D11Texture2D **out_tex)
+{ (void)w; (void)h; (void)hdr; (void)colour_tex; (void)mvec_tex;
+  (void)out_tex; return -1; }
+int  ngx_fg_run(int index, int count) { (void)index; (void)count; return -1; }
+void ngx_fg_reset_history(void)  { }
+int  ngx_fg_available(void)      { return 0; }
+void ngx_fg_free_size(void)      { }
+void ngx_fg_uninit(void)         { }
 
 #endif

@@ -718,15 +718,22 @@ int ui_context_menu(const UIMenuState *st,
                     UI_MENU_FGMULT_4X, L"4X");
         /* Greyed out unless FG is on -- the multiplier only matters then. */
         AppendMenuW(fm, MF_SEPARATOR, 0, NULL);
-        AppendMenuW(fm, MF_TICK(!st->fg_rife), UI_MENU_FG_FLOW, L"광학 흐름\tR");
-        AppendMenuW(fm, MF_TICK(st->fg_rife),  UI_MENU_FG_RIFE, L"RIFE\tR");
+        AppendMenuW(fm, MF_TICK(!st->fg_rife && !st->fg_dlss),
+                    UI_MENU_FG_FLOW, L"광학 흐름\tR");
+        AppendMenuW(fm, MF_TICK(st->fg_rife && !st->fg_dlss),
+                    UI_MENU_FG_RIFE, L"RIFE\tR");
+        /* Greyed rather than hidden where it cannot run, so it is clear the
+         * engine exists and that something is missing - the same choice the
+         * 360 items make. */
+        AppendMenuW(fm, MF_TICK(st->fg_dlss) | (st->fg_dlss_ok ? 0 : MF_GRAYED),
+                    UI_MENU_FG_DLSS, L"DLSS 생성\tR");
         AppendMenuW(fm, MF_SEPARATOR, 0, NULL);
         AppendMenuW(fm, MF_TICK(st->fg_debug), UI_MENU_FG_DEBUG,
                     L"생성 프레임 표시기\tI");
         AppendMenuW(fx, MF_POPUP | (st->fg ? 0 : MF_GRAYED), (UINT_PTR)fm,
                     L"FG 프레임 생성 배수");
         AppendMenuW(fx, MF_TICK(st->dlss),
-                    UI_MENU_DLSSNR, L"DLSS 화질 개선");
+                    UI_MENU_DLSSNR, L"DLSS 화질 개선\tN");
         AppendMenuW(fx, MF_TICK(st->vsr), UI_MENU_VSR, L"VSR 초해상도\tU");
         _snwprintf(lbl, 64, L"  배율 %dx\tShift+U", st->vsr_scale);
         AppendMenuW(vs, MF_TICK(st->vsr_scale == 2), UI_MENU_VSR_2X, L"2x");

@@ -119,6 +119,16 @@ int  fsr_fg_draw(SDL_Renderer *renderer, struct AVFrame *prev, struct AVFrame *n
 int  fsr_fg_prepare(SDL_Renderer *renderer, struct AVFrame *prev, struct AVFrame *next);
 int  fsr_fg_available(void);
 
+/* DLSS frame generation: the NGX generator replaces the optical-flow warp,
+ * on the same flow field. Needs what DLSS-NR needs plus nvngx_dlssg.dll, and
+ * only produces the midpoint of a pair, so a multiplier above 2x still uses
+ * the warp for the other phases. fsr_fg_nv_possible() reports whether it is
+ * worth offering at all; fsr_fg_nv_active() whether it is actually running. */
+void fsr_fg_nv_set(int on);
+int  fsr_fg_nv_active(void);
+int  fsr_fg_nv_possible(void);
+void fsr_fg_nv_reset(void);
+
 /* RIFE frame generation: a learned per-pixel alternative to the block-grid
  * optical flow, used in place of the warp while it is on and the frame is
  * small enough to fit the time budget (see ffplay_rife.h). fsr_rife_active()
