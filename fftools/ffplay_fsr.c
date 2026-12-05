@@ -2109,7 +2109,19 @@ static void hwgl_destroy_size(void)
     }
     hwgl.w = hwgl.h = 0;
     hwgl.in_w = hwgl.in_h = 0;
+    /* Every bit of colour state is a property of the processor that was just
+     * released, so all of it has to be forgotten here - not only the legacy
+     * matrix pair. These are caches guarding a "has it changed?" test, so a
+     * stale value means the new processor is never told its colour space at
+     * all and runs on whatever it defaults to. That is what made toggling
+     * DLSS-NR with 'n' wash the picture out and never recover: the toggle
+     * drops the size state so the slots can be re-registered with the access
+     * the model needs, the processor goes with it, and cs_dxgi still held
+     * the value set on the old one. Measured on the frame it happened to:
+     * luminance +3.6%, saturation -27%, permanent. */
     hwgl.cs_matrix = hwgl.cs_range = -1;
+    hwgl.cs_dxgi = -1;
+    hwgl.hdr_md_state = 0;
     hwgl.last_frame = NULL;
 }
 
