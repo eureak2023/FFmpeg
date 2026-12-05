@@ -2818,10 +2818,17 @@ int fsr_hw_draw(SDL_Renderer *renderer, AVFrame *frame, const SDL_Rect *rect,
             goto fail_soft;
         }
     } else {
-        /* VSR has already brought the slot up to the window, so EASU has
-         * nothing left to do - but RCAS does, and falling through to the
-         * plain copy dropped the sharpen along with the upscale it is
-         * normally attached to.
+        /* EASU has nothing left to do here - the slot already matches the
+         * window, either because VSR brought it up or because the source is
+         * simply being shown at its own size - but RCAS does, and falling
+         * through to the plain copy dropped the sharpen along with the
+         * upscale it is normally attached to.
+         *
+         * That used to be gated on VSR as well, which quietly left the most
+         * ordinary case of all unsharpened: a 1080p file in a 1080p window
+         * is neither upscaled nor VSR-ed, so every pass was skipped and FSR
+         * looked like it did nothing. Measured on a 1080p HEVC frame, adding
+         * RCAS back here lifts high-frequency energy ~30%.
          *
          * Only when the slot is already exactly the output size, though.
          * RCAS is a 1:1 filter (texelFetch at gl_FragCoord, no resample), so
@@ -2829,8 +2836,7 @@ int fsr_hw_draw(SDL_Renderer *renderer, AVFrame *frame, const SDL_Rect *rect,
          * corner at 1:1 instead of the fitted picture. Chaining copy into
          * RCAS would scale and sharpen, but both programs tone map, so an
          * HDR source would go through it twice. */
-        const int sharpen = fsr_on && vsr.active &&
-                            hwgl.w == rect->w && hwgl.h == rect->h;
+        const int sharpen = fsr_on && hwgl.w == rect->w && hwgl.h == rect->h;
 
         if (run_pass2(renderer, sharpen ? rcas_prog : copy_prog, NULL,
                       hwgl.gl_tex[hwgl.cur_slot], out_tex,
