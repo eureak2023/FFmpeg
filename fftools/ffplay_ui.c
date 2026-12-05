@@ -667,16 +667,18 @@ static LRESULT CALLBACK menu_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 }
 #endif
 
-int ui_context_menu(int fsr_on, int nr_on, int fg_on, int lada_on, int jasna_on,
-                    int fg_mult, int dlss_on,
-                    int aout_mode, int scale_mode, int sub_on,
-                    const UIAudioTracks *atracks,
+/* MF_STRING plus a tick when `on`. */
+#define MF_TICK(on) (MF_STRING | ((on) ? MF_CHECKED : 0))
+
+int ui_context_menu(const UIMenuState *st,
                     void (*on_idle)(void *), void *idle_ctx)
 {
+    const UIAudioTracks *atracks = st->atracks;
+    wchar_t lbl[64];
 #ifdef _WIN32
     SDL_SysWMinfo wm;
     HWND owner = NULL;
-    HMENU menu, fx, ao, sc, su, fm, at = NULL;
+    HMENU menu, fx, ao, sc, su, fm, vs, ws, pl, vp, at = NULL;
     POINT pt;
     int cmd = 0;
 
@@ -689,43 +691,99 @@ int ui_context_menu(int fsr_on, int nr_on, int fg_on, int lada_on, int jasna_on,
     sc   = CreatePopupMenu();
     su   = CreatePopupMenu();
     fm   = CreatePopupMenu();
-    if (owner && menu && fx && ao && sc && su && fm) {
+    vs   = CreatePopupMenu();
+    vp   = CreatePopupMenu();
+    ws   = CreatePopupMenu();
+    pl   = CreatePopupMenu();
+    if (owner && menu && fx && ao && sc && su && fm && vs && ws && pl && vp) {
         AppendMenuW(menu, MF_STRING, UI_MENU_OPEN, L"파일 열기(&O)...");
-        AppendMenuW(fx, MF_STRING | (fsr_on ? MF_CHECKED : 0),
-                    UI_MENU_FSR, L"FSR 업스케일");
-        AppendMenuW(fx, MF_STRING | (nr_on ? MF_CHECKED : 0),
-                    UI_MENU_NR, L"NR 노이즈 제거");
-        AppendMenuW(fx, MF_STRING | (fg_on ? MF_CHECKED : 0),
-                    UI_MENU_FG, L"FG 프레임 생성");
-        (void)lada_on;   /* lada engine removed; jasna is the only restoration engine */
-        AppendMenuW(fx, MF_STRING | (jasna_on ? MF_CHECKED : 0),
+        AppendMenuW(fx, MF_TICK(st->fsr), UI_MENU_FSR, L"FSR 업스케일\tX");
+        /* The two sharpness steps carry the current value, so the menu does
+         * not need a slider to be useful. */
+        _snwprintf(lbl, 64, L"  선명하게 (%d%%)\t+", st->sharp_pct);
+        AppendMenuW(fx, MF_STRING | (st->fsr ? 0 : MF_GRAYED),
+                    UI_MENU_SHARP_UP, lbl);
+        AppendMenuW(fx, MF_STRING | (st->fsr ? 0 : MF_GRAYED),
+                    UI_MENU_SHARP_DOWN, L"  부드럽게\t-");
+        AppendMenuW(fx, MF_TICK(st->nr), UI_MENU_NR, L"NR 노이즈 제거\tD");
+        AppendMenuW(fx, MF_TICK(st->fg), UI_MENU_FG, L"FG 프레임 생성\tG");
+        (void)st->lada;  /* lada engine removed; jasna is the only restoration engine */
+        AppendMenuW(fx, MF_TICK(st->jasna),
                     UI_MENU_JASNA, L"Jasna 적용");
-        AppendMenuW(fm, MF_STRING | (fg_mult == 2 ? MF_CHECKED : 0),
+        AppendMenuW(fm, MF_TICK(st->fg_mult == 2),
                     UI_MENU_FGMULT_2X, L"2X");
-        AppendMenuW(fm, MF_STRING | (fg_mult == 3 ? MF_CHECKED : 0),
+        AppendMenuW(fm, MF_TICK(st->fg_mult == 3),
                     UI_MENU_FGMULT_3X, L"3X");
-        AppendMenuW(fm, MF_STRING | (fg_mult == 4 ? MF_CHECKED : 0),
+        AppendMenuW(fm, MF_TICK(st->fg_mult == 4),
                     UI_MENU_FGMULT_4X, L"4X");
         /* Greyed out unless FG is on -- the multiplier only matters then. */
-        AppendMenuW(fx, MF_POPUP | (fg_on ? 0 : MF_GRAYED), (UINT_PTR)fm,
+        AppendMenuW(fm, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(fm, MF_TICK(!st->fg_rife), UI_MENU_FG_FLOW, L"광학 흐름\tR");
+        AppendMenuW(fm, MF_TICK(st->fg_rife),  UI_MENU_FG_RIFE, L"RIFE\tR");
+        AppendMenuW(fm, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(fm, MF_TICK(st->fg_debug), UI_MENU_FG_DEBUG,
+                    L"생성 프레임 표시기\tI");
+        AppendMenuW(fx, MF_POPUP | (st->fg ? 0 : MF_GRAYED), (UINT_PTR)fm,
                     L"FG 프레임 생성 배수");
-        AppendMenuW(fx, MF_STRING | (dlss_on ? MF_CHECKED : 0),
+        AppendMenuW(fx, MF_TICK(st->dlss),
                     UI_MENU_DLSSNR, L"DLSS 화질 개선");
-        AppendMenuW(sc, MF_STRING | (scale_mode == 0 ? MF_CHECKED : 0),
+        AppendMenuW(fx, MF_TICK(st->vsr), UI_MENU_VSR, L"VSR 초해상도\tU");
+        _snwprintf(lbl, 64, L"  배율 %dx\tShift+U", st->vsr_scale);
+        AppendMenuW(vs, MF_TICK(st->vsr_scale == 2), UI_MENU_VSR_2X, L"2x");
+        AppendMenuW(vs, MF_TICK(st->vsr_scale == 3), UI_MENU_VSR_3X, L"3x");
+        AppendMenuW(vs, MF_TICK(st->vsr_scale == 4), UI_MENU_VSR_4X, L"4x");
+        AppendMenuW(fx, MF_POPUP | (st->vsr ? 0 : MF_GRAYED), (UINT_PTR)vs, lbl);
+        AppendMenuW(fx, MF_SEPARATOR, 0, NULL);
+        /* Greyed rather than hidden on an ordinary file, so it is clear the
+         * viewer exists and why it cannot run here. */
+        AppendMenuW(fx, MF_TICK(st->vr360) | (st->vr360_ok ? 0 : MF_GRAYED),
+                    UI_MENU_VR360, L"360 보기\tZ");
+        AppendMenuW(fx, MF_STRING | (st->vr360 ? 0 : MF_GRAYED),
+                    UI_MENU_VR360_RESET, L"  시점 초기화\tShift+Z");
+        /* All three layouts are 2:1 frames and the files carry no metadata,
+         * so this is a choice rather than something to detect. It is spelled
+         * out instead of being one cycling item: picking the wrong one just
+         * looks broken, and a list shows what the right one might be. */
+        AppendMenuW(vp, MF_TICK(st->vr_proj == 0), UI_MENU_VR_DFISH,
+                    L"듀얼 피시아이 (Gear 360)");
+        AppendMenuW(vp, MF_TICK(st->vr_proj == 1), UI_MENU_VR_SBS180,
+                    L"VR180 좌우 분할");
+        AppendMenuW(vp, MF_TICK(st->vr_proj == 2), UI_MENU_VR_EQUI360,
+                    L"360 등장방형");
+        AppendMenuW(fx, MF_POPUP | (st->vr360_ok ? 0 : MF_GRAYED),
+                    (UINT_PTR)vp, L"  영상 형식(&P)");
+        AppendMenuW(fx, MF_SEPARATOR, 0, NULL);
+        _snwprintf(lbl, 64, L"색 진하게 (%d%%)\tK", st->colour_pct);
+        AppendMenuW(fx, MF_STRING, UI_MENU_COLOUR_UP, lbl);
+        AppendMenuW(fx, MF_STRING, UI_MENU_COLOUR_DOWN, L"색 연하게\tShift+K");
+        _snwprintf(lbl, 64, L"HDR 밝게 (%d%%)\tH", st->hdr_pct);
+        AppendMenuW(fx, MF_STRING | (st->hdr_active ? 0 : MF_GRAYED),
+                    UI_MENU_HDR_UP, lbl);
+        AppendMenuW(fx, MF_STRING | (st->hdr_active ? 0 : MF_GRAYED),
+                    UI_MENU_HDR_DOWN, L"HDR 어둡게\tShift+H");
+        AppendMenuW(sc, MF_TICK(st->scale_mode == 0),
                     UI_MENU_SCALE_FIT, L"비율 유지");
-        AppendMenuW(sc, MF_STRING | (scale_mode == 1 ? MF_CHECKED : 0),
+        AppendMenuW(sc, MF_TICK(st->scale_mode == 1),
                     UI_MENU_SCALE_FILL, L"비율 유지 꽉찬 화면");
-        AppendMenuW(sc, MF_STRING | (scale_mode == 2 ? MF_CHECKED : 0),
+        AppendMenuW(sc, MF_TICK(st->scale_mode == 2),
                     UI_MENU_SCALE_STRETCH, L"비율 유지하지 않음");
         AppendMenuW(fx, MF_SEPARATOR, 0, NULL);
         AppendMenuW(fx, MF_POPUP, (UINT_PTR)sc, L"화면 비율(&R)");
+        AppendMenuW(ws, MF_STRING, UI_MENU_WIN_50,  L"50%\t1");
+        AppendMenuW(ws, MF_STRING, UI_MENU_WIN_100, L"100%\t2");
+        AppendMenuW(ws, MF_STRING, UI_MENU_WIN_150, L"150%\t3");
+        AppendMenuW(ws, MF_STRING, UI_MENU_WIN_200, L"200%\t4");
+        AppendMenuW(fx, MF_POPUP | (st->fullscreen ? MF_GRAYED : 0),
+                    (UINT_PTR)ws, L"창 크기(&W)");
+        AppendMenuW(fx, MF_TICK(st->fullscreen), UI_MENU_FULLSCREEN,
+                    L"전체 화면\tF");
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)fx, L"영상 효과(&E)");
         /* aout_mode: 0 source, 1 stereo downmix, 2 surround upmix */
-        AppendMenuW(ao, MF_STRING | (aout_mode == 0 ? MF_CHECKED : 0),
+        AppendMenuW(ao, MF_TICK(st->aout_mode == 0),
                     UI_MENU_AOUT_ORIG, L"원본 그대로 출력");
-        AppendMenuW(ao, MF_STRING | (aout_mode == 1 ? MF_CHECKED : 0),
+        AppendMenuW(ao, MF_TICK(st->aout_mode == 1),
                     UI_MENU_AOUT_STEREO, L"2.0 스테레오");
-        AppendMenuW(ao, MF_STRING | (aout_mode == 2 ? MF_CHECKED : 0),
+        AppendMenuW(ao, MF_TICK(st->aout_mode == 2),
                     UI_MENU_AOUT_SURROUND, L"서라운드 업믹스 (2.0 소스)");
         /* Only worth showing when the file actually has something to choose
          * between; a single-track file gets the plain 소리 출력 menu. */
@@ -745,9 +803,19 @@ int ui_context_menu(int fsr_on, int nr_on, int fg_on, int lada_on, int jasna_on,
             AppendMenuW(ao, MF_POPUP, (UINT_PTR)at, L"소리 선택(&T)");
         }
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)ao, L"소리 출력(&A)");
-        AppendMenuW(su, MF_STRING | (sub_on ? MF_CHECKED : 0),
+        AppendMenuW(su, MF_TICK(st->sub_on),
                     UI_MENU_SUB_SHOW, L"자막 보이기");
+        AppendMenuW(su, MF_STRING, UI_MENU_SUB_NEXT, L"다음 자막 트랙\tT");
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)su, L"자막(&S)");
+        AppendMenuW(pl, MF_STRING, UI_MENU_FILE_PREV, L"이전 파일\tPgUp");
+        AppendMenuW(pl, MF_STRING, UI_MENU_FILE_NEXT, L"다음 파일\tPgDn");
+        AppendMenuW(pl, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(pl, MF_STRING, UI_MENU_FILE_DELETE, L"파일 삭제\tDel");
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)pl, L"재생 목록(&L)");
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(menu, MF_TICK(st->vis), UI_MENU_VIS, L"소리 시각화\tV");
+        AppendMenuW(menu, MF_TICK(st->status), UI_MENU_STATUS,
+                    L"상태 표시\tTab");
         AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
         AppendMenuW(menu, MF_STRING, UI_MENU_CLOSE, L"닫기(&X)");
         GetCursorPos(&pt);

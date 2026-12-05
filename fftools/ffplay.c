@@ -41,6 +41,8 @@
 #include "libavutil/fifo.h"
 #include "libavutil/parseutils.h"
 #include "libavutil/samplefmt.h"
+#include "libavutil/spherical.h"
+#include "libavutil/stereo3d.h"
 #include "libavutil/time.h"
 #include "libavutil/bprint.h"
 #include "libavformat/avformat.h"
@@ -447,11 +449,15 @@ static const char *jasna_home = "D:/Source_AI/ffplay-fsr1/jasna"; /* jasna sourc
 static SDL_Texture *lada_texture = NULL; /* upload target for restored RGB24 frames */
 static int show_fps = 0;           /* FPS overlay, toggled with TAB */
 /* 360 viewer, off until asked for. It deliberately does not switch itself on:
- * these files carry no spherical metadata at all - a Gear 360 writes none - so
- * the only hint is the 2:1 frame shape, and a stitched equirectangular file is
- * 2:1 as well and would be mapped as if it were two fisheye circles. Guessing
+ * these files mostly carry no spherical metadata at all - a Gear 360 writes
+ * none, and a re-encoded VR release has had its boxes stripped - so the only
+ * hint is the 2:1 frame shape, which every supported layout shares. Guessing
  * wrong is worse than not guessing. */
 static int vr360;
+/* Which layout the 2:1 frame holds; FSR_VR_* . The file is asked first and
+ * wins when it answers, otherwise this is the remembered choice and the
+ * 영상 형식 submenu changes it. */
+static int vr360_proj = FSR_VR_DFISHEYE;
 static int vr_look;                /* a video-area drag is steering the view */
 static int vr_look_x, vr_look_y;
 static VideoState *hud_is;         /* stream the TAB media info block reports on */
@@ -1250,8 +1256,11 @@ static void video_image_display(VideoState *is)
             vp->flip_v = vp->frame->linesize[0] < 0;
         }
 
-        if (!fsr || !fsr_draw(renderer, is->vid_texture, vp->width, vp->height, rect,
-                              vp->flip_v, fsr_sharpness))
+        /* fsr_draw also carries the 360 viewer, so it is called when
+         * either is wanted rather than only for FSR. */
+        if ((!fsr && !fsr_sphere_active()) ||
+            !fsr_draw(renderer, is->vid_texture, vp->width, vp->height, rect,
+                      vp->flip_v, fsr_sharpness))
             SDL_RenderCopyEx(renderer, is->vid_texture, NULL, rect, 0, NULL, vp->flip_v ? SDL_FLIP_VERTICAL : 0);
         set_sdl_yuv_conversion_mode(NULL);
     }
@@ -1608,6 +1617,9 @@ static void load_settings(void)
             vsr = v;
         else if (sscanf(line, "vsr_scale=%d", &v) == 1 && v >= 2 && v <= 4)
             vsr_scale = v;
+        else if (sscanf(line, "vr360_proj=%d", &v) == 1 &&
+                 v >= 0 && v < FSR_VR_PROJ_N)
+            vr360_proj = v;
         else if (sscanf(line, "saturation=%d", &v) == 1 && v >= 0 && v <= 200)
             saturation = v / 100.0f;
         /* dlss_nr_str / dlss_nr_prev were the old adjustable strength; they are
@@ -1648,6 +1660,7 @@ static void save_settings(VideoState *is)
     fprintf(f, "video_vis=%d\n", video_vis);
     fprintf(f, "vsr=%d\n", vsr);
     fprintf(f, "vsr_scale=%d\n", vsr_scale);
+    fprintf(f, "vr360_proj=%d\n", vr360_proj);
     fprintf(f, "saturation=%d\n", (int)lrintf(saturation * 100.0f));
     fprintf(f, "dlss_nr=%d\n", dlss_nr);
 
@@ -1819,10 +1832,11 @@ static void status_hud_update(int fps)
                 n += snprintf(buf + n, sizeof(buf) - n, "\nVSR N/A");
         }
         if (fsr_sphere_active() && n < (int)sizeof(buf))
-            n += snprintf(buf + n, sizeof(buf) - n, "\n360 %d/%d %dFOV",
+            n += snprintf(buf + n, sizeof(buf) - n, "\n360 %d/%d %dFOV\n%s",
                           (int)lrintf(fsr_sphere_yaw_deg()),
                           (int)lrintf(fsr_sphere_pitch_deg()),
-                          (int)lrintf(fsr_sphere_fov_deg()));
+                          (int)lrintf(fsr_sphere_fov_deg()),
+                          fsr_sphere_proj_name(fsr_sphere_proj()));
         /* only worth a line while it is actually changing the picture */
         if (saturation != 1.0f && n < (int)sizeof(buf))
             n += snprintf(buf + n, sizeof(buf) - n, "\nCOLOR %d",
@@ -4436,6 +4450,60 @@ static int create_hwaccel(const AVCodec **codec, AVBufferRef **device_ctx)
 }
 
 /* open a given stream. Return 0 if OK */
+/* The OpenGL pipeline carries the 360 viewer as well as FSR, so either one
+ * needs it up. Built at most once: fsr_init() rebuilds every program and
+ * texture from scratch, so a second call would strand the first set, and a
+ * pipeline that failed once fails for the same reason every time. */
+static int ensure_gl_pipeline(void)
+{
+    static int tried;
+
+    if (fsr_available())
+        return 1;
+    if (tried || !renderer)
+        return 0;
+    tried = 1;
+    if (fsr_init(renderer) < 0) {
+        av_log(NULL, AV_LOG_WARNING,
+               "FSR: OpenGL pipeline unavailable, falling back to standard SDL rendering\n");
+        return 0;
+    }
+    return 1;
+}
+
+/* The file's own answer about its sphere, when it has one. Most VR releases
+ * are re-encodes with every box stripped, so this usually finds nothing and
+ * the remembered choice stands. */
+static int vr_proj_from_metadata(const AVStream *st)
+{
+    const AVPacketSideData *sd;
+    enum AVStereo3DType stereo = AV_STEREO3D_2D;
+
+    if (!st || !st->codecpar)
+        return -1;
+    sd = av_packet_side_data_get(st->codecpar->coded_side_data,
+                                 st->codecpar->nb_coded_side_data,
+                                 AV_PKT_DATA_STEREO3D);
+    if (sd && sd->size >= sizeof(AVStereo3D))
+        stereo = ((const AVStereo3D *)sd->data)->type;
+
+    sd = av_packet_side_data_get(st->codecpar->coded_side_data,
+                                 st->codecpar->nb_coded_side_data,
+                                 AV_PKT_DATA_SPHERICAL);
+    if (!sd || sd->size < sizeof(AVSphericalMapping))
+        return -1;
+    switch (((const AVSphericalMapping *)sd->data)->projection) {
+    case AV_SPHERICAL_HALF_EQUIRECTANGULAR:
+        /* 180 content only fills a 2:1 frame when it is a stereo pair. */
+        return FSR_VR_SBS180;
+    case AV_SPHERICAL_EQUIRECTANGULAR:
+        return stereo == AV_STEREO3D_SIDEBYSIDE ? FSR_VR_SBS180
+                                                : FSR_VR_EQUI360;
+    default:
+        return -1;
+    }
+}
+
 static int stream_component_open(VideoState *is, int stream_index)
 {
     AVFormatContext *ic = is->ic;
@@ -4626,8 +4694,18 @@ static int stream_component_open(VideoState *is, int stream_index)
                 hdr = "SDR";
             ui_set_badges(avctx->hw_device_ctx ? "H/W" : "S/W", vname, hdr,
                           NULL, NULL);
-            /* Only for a frame that can actually be two fisheye circles;
-             * asking for it on anything else would map garbage. */
+            {   /* a file that states its own layout overrules the setting */
+                int p = vr_proj_from_metadata(is->video_st);
+
+                if (p >= 0 && p != vr360_proj) {
+                    vr360_proj = p;
+                    av_log(NULL, AV_LOG_INFO, "360: file declares %s\n",
+                           fsr_sphere_proj_name(p));
+                }
+            }
+            fsr_sphere_set_proj(vr360_proj);
+            /* Only for a frame that can actually hold a sphere; asking for it
+             * on anything else would map garbage. */
             fsr_sphere_set(vr360 && fsr_sphere_fits(avctx->width, avctx->height));
             hud_src_w   = avctx->width;
             hud_src_h   = avctx->height;
@@ -5622,12 +5700,32 @@ static char *wait_for_input_file(void)
             if (ev.type == SDL_MOUSEBUTTONDOWN &&
                 ev.button.button == SDL_BUTTON_RIGHT) {
                 /* No file open yet: no audio tracks to offer. */
-                switch (ui_context_menu(fsr, fsr_denoise, fsr_fg,
-                                        lada && !lada_is_jasna(), lada && lada_is_jasna(),
-                                        fg_mult, dlss_nr > 0,
-                                        audio_stereo ? 1 : audio_upmix ? 2 : 0,
-                                        video_scaling, subtitle_shown,
-                                        NULL, NULL, NULL)) {
+                UIMenuState st = { 0 };
+
+                /* No file yet: the toggles still record a choice for when one
+                 * opens, so the menu shows them rather than an empty shell. */
+                st.fsr        = fsr;
+                st.nr         = fsr_denoise;
+                st.fg         = fsr_fg;
+                st.fg_mult    = fg_mult;
+                st.fg_rife    = fsr_rife;
+                st.fg_debug   = fg_debug;
+                st.lada       = lada && !lada_is_jasna();
+                st.jasna      = lada && lada_is_jasna();
+                st.dlss       = dlss_nr > 0;
+                st.vsr        = vsr > 0;
+                st.vsr_scale  = vsr_scale;
+                st.vr360      = vr360;
+                st.vr_proj    = vr360_proj;
+                st.vis        = video_vis;
+                st.status     = show_fps;
+                st.aout_mode  = audio_stereo ? 1 : audio_upmix ? 2 : 0;
+                st.scale_mode = video_scaling;
+                st.sub_on     = subtitle_shown;
+                st.sharp_pct  = (int)lrintf((2.0f - fsr_sharpness) / 2.0f * 100.0f);
+                st.colour_pct = (int)lrintf(saturation * 100.0f);
+                st.hdr_pct    = hdr_bright;
+                switch (ui_context_menu(&st, NULL, NULL)) {
                 case UI_MENU_OPEN: {
                     char *f = ui_open_file_dialog();
 
@@ -5755,6 +5853,40 @@ static void apply_engine(VideoState *is, int to_jasna)
 /* Route mouse events through the on-screen controls; returns nonzero when
  * the event was consumed (default handling must be skipped), 2 when the
  * open-file dialog was requested. */
+/* Everything the context menu ticks, greys or prints. One place, so the menu
+ * cannot drift from what the keys actually do. */
+static void fill_menu_state(VideoState *is, UIMenuState *st,
+                            const UIAudioTracks *atracks)
+{
+    memset(st, 0, sizeof(*st));
+    st->fsr        = fsr;
+    st->nr         = fsr_denoise;
+    st->fg         = fsr_fg;
+    st->fg_mult    = fg_mult;
+    st->fg_rife    = fsr_rife;
+    st->fg_debug   = fg_debug;
+    st->lada       = lada_active() && !lada_is_jasna();
+    st->jasna      = lada_active() && lada_is_jasna();
+    st->dlss       = dlss_nr > 0;
+    st->vsr        = fsr_vsr_setting() > 0;
+    st->vsr_scale  = vsr_scale;
+    st->vr360      = fsr_sphere_setting();
+    st->vr360_ok   = fsr_sphere_fits(hud_src_w, hud_src_h);
+    st->vr_proj    = vr360_proj;
+    st->vis        = video_vis;
+    st->status     = show_fps;
+    st->aout_mode  = audio_stereo ? 1 : audio_upmix ? 2 : 0;
+    st->scale_mode = video_scaling;
+    st->sub_on     = subtitle_shown;
+    st->sharp_pct  = (int)lrintf((2.0f - fsr_sharpness) / 2.0f * 100.0f);
+    st->colour_pct = (int)lrintf(saturation * 100.0f);
+    st->hdr_pct    = hdr_bright;
+    st->hdr_active = fsr_hdr_active();
+    st->fullscreen = is_full_screen;
+    st->atracks    = atracks;
+    (void)is;
+}
+
 static int handle_ui_event(VideoState *cur_stream, const SDL_Event *event)
 {
     double seek_frac = 0.0;
@@ -5769,16 +5901,12 @@ static int handle_ui_event(VideoState *cur_stream, const SDL_Event *event)
         event->button.button == SDL_BUTTON_RIGHT) {
         UIAudioTracks atracks;
         int amap[UI_MAX_ATRACKS];
-        int sym = 0, cmd;
+        int sym = 0, mod = 0, cmd;
+        UIMenuState st;
 
         build_audio_tracks(cur_stream, &atracks, amap);
-        cmd = ui_context_menu(fsr, fsr_denoise, fsr_fg,
-                              lada_active() && !lada_is_jasna(),
-                              lada_active() && lada_is_jasna(), fg_mult,
-                              dlss_nr > 0,
-                              audio_stereo ? 1 : audio_upmix ? 2 : 0,
-                              video_scaling, subtitle_shown,
-                              &atracks, menu_idle_present, cur_stream);
+        fill_menu_state(cur_stream, &st, &atracks);
+        cmd = ui_context_menu(&st, menu_idle_present, cur_stream);
         switch (cmd) {
         case UI_MENU_OPEN:
             return 2; /* caller runs the dialog and switches the input */
@@ -5787,6 +5915,65 @@ static int handle_ui_event(VideoState *cur_stream, const SDL_Event *event)
         case UI_MENU_FSR: sym = SDLK_x; break;
         case UI_MENU_NR:  sym = SDLK_d; break;
         case UI_MENU_FG:  sym = SDLK_g; break;
+        /* Each of these is its hotkey, pushed as a key event, so the menu and
+         * the key cannot behave differently. */
+        case UI_MENU_SHARP_UP:    sym = SDLK_EQUALS; break;
+        case UI_MENU_SHARP_DOWN:  sym = SDLK_MINUS;  break;
+        case UI_MENU_FG_DEBUG:    sym = SDLK_i;      break;
+        case UI_MENU_FG_FLOW:     if (fsr_rife)  sym = SDLK_r; break;
+        case UI_MENU_FG_RIFE:     if (!fsr_rife) sym = SDLK_r; break;
+        case UI_MENU_VSR:         sym = SDLK_u;      break;
+        case UI_MENU_VR360:       sym = SDLK_z;      break;
+        /* No hotkey of its own: it is a three-way pick, not a toggle. */
+        case UI_MENU_VR_DFISH:
+        case UI_MENU_VR_SBS180:
+        case UI_MENU_VR_EQUI360: {
+            vr360_proj = cmd == UI_MENU_VR_DFISH   ? FSR_VR_DFISHEYE :
+                         cmd == UI_MENU_VR_SBS180  ? FSR_VR_SBS180
+                                                   : FSR_VR_EQUI360;
+            fsr_sphere_set_proj(vr360_proj);
+            av_log(NULL, AV_LOG_INFO, "360 source layout: %s\n",
+                   fsr_sphere_proj_name(vr360_proj));
+            if (renderer && fsr_sphere_active())
+                fsr_toast_show(renderer, fsr_sphere_proj_name(vr360_proj));
+            if (show_fps)
+                status_hud_update(-1);
+            cur_stream->force_refresh = 1;
+            break;
+        }
+        case UI_MENU_VR360_RESET: sym = SDLK_z; mod = KMOD_SHIFT; break;
+        case UI_MENU_COLOUR_UP:   sym = SDLK_k;      break;
+        case UI_MENU_COLOUR_DOWN: sym = SDLK_k; mod = KMOD_SHIFT; break;
+        case UI_MENU_HDR_UP:      sym = SDLK_h;      break;
+        case UI_MENU_HDR_DOWN:    sym = SDLK_h; mod = KMOD_SHIFT; break;
+        case UI_MENU_WIN_50:      sym = SDLK_1;      break;
+        case UI_MENU_WIN_100:     sym = SDLK_2;      break;
+        case UI_MENU_WIN_150:     sym = SDLK_3;      break;
+        case UI_MENU_WIN_200:     sym = SDLK_4;      break;
+        case UI_MENU_FULLSCREEN:  sym = SDLK_f;      break;
+        case UI_MENU_VIS:         sym = SDLK_v;      break;
+        case UI_MENU_STATUS:      sym = SDLK_TAB;    break;
+        case UI_MENU_SUB_NEXT:    sym = SDLK_t;      break;
+        case UI_MENU_FILE_PREV:   sym = SDLK_PAGEUP; break;
+        case UI_MENU_FILE_NEXT:   sym = SDLK_PAGEDOWN; break;
+        case UI_MENU_FILE_DELETE: sym = SDLK_DELETE; break;
+        /* The VSR factor has no key of its own that lands on a given value -
+         * shift+u only steps - so set it here and say so the same way. */
+        case UI_MENU_VSR_2X:
+        case UI_MENU_VSR_3X:
+        case UI_MENU_VSR_4X: {
+            char toast[16];
+
+            vsr_scale = cmd == UI_MENU_VSR_2X ? 2 :
+                        cmd == UI_MENU_VSR_3X ? 3 : 4;
+            fsr_vsr_set_scale(vsr_scale);
+            snprintf(toast, sizeof(toast), "VSR %dX", vsr_scale);
+            av_log(NULL, AV_LOG_INFO, "VSR scale: %dx\n", vsr_scale);
+            if (renderer)
+                fsr_toast_show(renderer, toast);
+            cur_stream->force_refresh = 1;
+            break;
+        }
         case UI_MENU_JASNA: apply_engine(cur_stream, 1); break;
         case UI_MENU_DLSSNR:
             apply_dlss_nr(!dlss_nr);
@@ -5840,11 +6027,12 @@ static int handle_ui_event(VideoState *cur_stream, const SDL_Event *event)
         }
         if (cmd >= UI_MENU_ATRACK_BASE && cmd < UI_MENU_ATRACK_BASE + atracks.nb)
             select_audio_track(cur_stream, amap[cmd - UI_MENU_ATRACK_BASE]);
-        if (sym) { /* reuse the x/d/g key toggles (toast + refresh) */
+        if (sym) { /* replay the item's own hotkey: one implementation */
             SDL_Event kev = { 0 };
 
             kev.type = SDL_KEYDOWN;
             kev.key.keysym.sym = sym;
+            kev.key.keysym.mod = mod;
             SDL_PushEvent(&kev);
         }
         cur_stream->force_refresh = 1; /* repaint after the modal menu */
@@ -6346,17 +6534,32 @@ static void event_loop(VideoState *cur_stream)
 
                     if (on && !fsr_sphere_fits(hud_src_w, hud_src_h)) {
                         av_log(NULL, AV_LOG_INFO,
-                               "360: %dx%d is not a dual-fisheye frame (needs 2:1)\n",
+                               "360: %dx%d cannot hold a sphere (needs 2:1)\n",
                                hud_src_w, hud_src_h);
+                        if (renderer)
+                            fsr_toast_show(renderer, "360 N/A");
+                    } else if (on && !ensure_gl_pipeline()) {
+                        av_log(NULL, AV_LOG_WARNING,
+                               "360: the OpenGL path is unavailable\n");
                         if (renderer)
                             fsr_toast_show(renderer, "360 N/A");
                     } else {
                         vr360 = on;
                         fsr_sphere_set(on);
-                        av_log(NULL, AV_LOG_INFO, "360 viewer: %s\n",
-                               on ? "on" : "off");
-                        if (renderer)
-                            fsr_toast_show(renderer, on ? "360 ON" : "360 OFF");
+                        av_log(NULL, AV_LOG_INFO, "360 viewer: %s (%s)\n",
+                               on ? "on" : "off",
+                               fsr_sphere_proj_name(vr360_proj));
+                        /* The layout is named on the way in: the wrong one
+                         * looks broken rather than empty, so the toast is
+                         * what points at the 영상 형식 menu. */
+                        if (renderer) {
+                            char t[32];
+
+                            snprintf(t, sizeof(t), "360 %s",
+                                     on ? fsr_sphere_proj_name(vr360_proj)
+                                        : "OFF");
+                            fsr_toast_show(renderer, t);
+                        }
                     }
                 }
                 if (show_fps)
@@ -6658,7 +6861,8 @@ static const OptionDef options[] = {
     { "volume",             OPT_TYPE_INT,             0, { &startup_volume}, "set startup volume 0=min 100=max", "volume" },
     { "f",                  OPT_TYPE_FUNC, OPT_FUNC_ARG, { .func_arg = opt_format }, "force format", "fmt" },
     { "stats",              OPT_TYPE_BOOL,   OPT_EXPERT, { &show_status }, "show status", "" },
-    { "vr360",              OPT_TYPE_BOOL,   OPT_EXPERT, { &vr360 }, "360 viewer for dual-fisheye footage: two circles side by side in a 2:1 frame, as a Samsung Gear 360 records. Drag with the left button to look around, the wheel zooms, 'z' toggles it and shift+'z' recentres. Off unless asked for - the files carry no spherical metadata, and a stitched equirectangular video has the same 2:1 shape but needs a different mapping", "" },
+    { "vr360",              OPT_TYPE_BOOL,   OPT_EXPERT, { &vr360 }, "360/VR viewer for a 2:1 frame. Drag with the left button to look around, the wheel zooms, 'z' toggles it and shift+'z' recentres. Off unless asked for: every supported layout is 2:1, so the shape cannot say which one a file holds, and the file itself usually does not either - see -vr360_proj", "" },
+    { "vr360_proj",         OPT_TYPE_INT,    OPT_EXPERT, { &vr360_proj }, "how the 2:1 frame lays the sphere out: 0 dual fisheye, as a Samsung Gear 360 records; 1 VR180 side-by-side, two 180x180 equirectangular eyes, which is what 8K VR releases are; 2 one equirectangular 360 panorama. Remembered across runs, overruled by the file's own spherical metadata when it has any, and changed at runtime from the 영상 효과 > 영상 형식 menu", "layout" },
     { "fast",               OPT_TYPE_BOOL,   OPT_EXPERT, { &fast }, "non spec compliant optimizations", "" },
     { "genpts",             OPT_TYPE_BOOL,   OPT_EXPERT, { &genpts }, "generate pts", "" },
     { "drp",                OPT_TYPE_INT,    OPT_EXPERT, { &decoder_reorder_pts }, "let decoder reorder pts 0=off 1=on -1=auto", ""},
@@ -6981,6 +7185,8 @@ int main(int argc, char **argv)
             fsr_set_saturation(saturation);
             fsr_vsr_set_scale(vsr_scale);
             fsr_vsr_set(vsr);
+            vr360_proj = av_clip(vr360_proj, 0, FSR_VR_PROJ_N - 1);
+            fsr_sphere_set_proj(vr360_proj);
             update_fg_refresh();
             if (lada && input_filename) {
                 if (lada_start(input_filename, lada_home, "cuda") < 0)

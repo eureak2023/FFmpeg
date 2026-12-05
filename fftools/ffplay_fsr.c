@@ -328,7 +328,7 @@ const char *fsr_gpu_name(void)
 static GLuint       easu_prog, rcas_prog, copy_prog, sphere_prog;
 static GLint        sph_invout_loc, sph_invsrc_loc, sph_lensc_loc, sph_lensr_loc;
 static GLint        sph_halffov_loc, sph_feather_loc, sph_yaw_loc, sph_pitch_loc;
-static GLint        sph_tanhalf_loc, sph_aspect_loc;
+static GLint        sph_tanhalf_loc, sph_aspect_loc, sph_proj_loc;
 static GLint        easu_con0_loc, rcas_sharp_loc, rcas_dns_loc, copy_invout_loc;
 static GLint        rcas_hdr_loc, rcas_peak_loc, copy_hdr_loc, copy_peak_loc;
 static GLint        rcas_sat_loc, copy_sat_loc;
@@ -669,10 +669,20 @@ static const char *copy_src =
 
 /* ---- 360 viewer -----------------------------------------------------------
  *
- * Dual-fisheye straight to a rectilinear view, in one pass. The frame holds
- * two circles, each inscribed in its own half, each covering a bit more than a
- * hemisphere; a pixel of the output is a ray, and the ray is looked up in
- * whichever lens can see it.
+ * Spherical footage straight to a rectilinear view, in one pass: a pixel of
+ * the output is a ray, and the ray is looked up in the source. Three source
+ * layouts are supported, all of which happen to be 2:1 frames, which is why
+ * the layout cannot be worked out from the shape and has to be told:
+ *
+ *   dual fisheye  - two circles side by side, as a Samsung Gear 360 records
+ *   VR180 SBS     - two 180x180 equirectangular eyes side by side; the left
+ *                   eye is shown, which is what every VR180 camera and every
+ *                   8K "VR" release writes
+ *   equirect 360  - one 2:1 equirectangular panorama, the YouTube 360 form
+ *
+ * The dual-fisheye case: the frame holds two circles, each inscribed in its
+ * own half, each covering a bit more than a hemisphere, and the ray is looked
+ * up in whichever lens can see it.
  *
  * The radial model is equidistant - r = theta / (lensFov/2) * R - which is
  * what these cameras actually use. That is not a guess: rendering an
@@ -682,7 +692,11 @@ static const char *copy_src =
  *
  * Both lenses are sampled every pixel and cross-faded over the few degrees
  * where their coverage overlaps, which costs one extra texture fetch and
- * removes the hard seam v360 leaves behind. */
+ * removes the hard seam v360 leaves behind.
+ *
+ * The equirectangular cases are a plain angle lookup. Both were checked the
+ * same way the fisheye one was - rendering a view with this math and with
+ * ffmpeg's own v360 at the same yaw/pitch/fov, then differencing. */
 static const char *sphere_src =
     "#version 330\n"
     "uniform sampler2D srcTex;\n"
@@ -696,6 +710,7 @@ static const char *sphere_src =
     "uniform float pitch;\n"
     "uniform float tanHalf;\n"     /* tan(view fov / 2) */
     "uniform float aspect;\n"      /* out height / out width */
+    "uniform int   proj;\n"        /* 0 dual fisheye, 1 VR180 SBS, 2 equirect */
     "out vec4 fragColor;\n"
     "const float PI = 3.14159265358979;\n"
     "void main() {\n"
@@ -708,6 +723,28 @@ static const char *sphere_src =
     "    d = vec3(d.x, d.y * cp - d.z * sp, d.y * sp + d.z * cp);\n"
     "    float cy = cos(yaw), sy = sin(yaw);\n"
     "    d = vec3(d.x * cy + d.z * sy, d.y, -d.x * sy + d.z * cy);\n"
+    /* Equirectangular layouts are a straight angle lookup. d.y is world up:
+     * the fisheye branch below reads -d.y for "down the picture", which is
+     * what makes it so, and the source rows run top-first either way. */
+    "    if (proj != 0) {\n"
+    "        float lon = atan(d.x, d.z);\n"
+    "        float lat = asin(clamp(d.y, -1.0, 1.0));\n"
+    "        vec2 uv;\n"
+    "        if (proj == 1) {\n"
+    /* Two 180x180 eyes side by side, left eye shown. Rays behind the camera
+     * have no pixels at all, so they go black rather than smearing the edge
+     * column across the whole back of the view. */
+    "            if (abs(lon) > PI * 0.5) {\n"
+    "                fragColor = vec4(0.0, 0.0, 0.0, 1.0);\n"
+    "                return;\n"
+    "            }\n"
+    "            uv = vec2((0.5 + lon / PI) * 0.5, 0.5 - lat / PI);\n"
+    "        } else {\n"
+    "            uv = vec2(0.5 + lon / (2.0 * PI), 0.5 - lat / PI);\n"
+    "        }\n"
+    "        fragColor = vec4(texture(srcTex, uv).rgb, 1.0);\n"
+    "        return;\n"
+    "    }\n"
     /* angle from each lens axis; the rear lens sees the opposite direction
      * and its horizontal axis is mirrored */
     "    float tF = acos(clamp(d.z, -1.0, 1.0));\n"
@@ -734,11 +771,16 @@ static const char *sphere_src =
 
 static struct {
     int      on;          /* the viewer is switched on */
+    int      proj;        /* FSR_VR_* source layout                       */
     float    yaw, pitch;  /* radians */
     float    fov;         /* horizontal view angle, radians */
     unsigned gen;         /* bumped on every look/zoom, so the frame cache
                            * in fsr_hw_draw knows the view moved */
-} sph = { 0, 0.0f, 0.0f, 1.7453293f /* 100 deg */, 0 };
+} sph = { 0, FSR_VR_DFISHEYE, 0.0f, 0.0f, 1.7453293f /* 100 deg */, 0 };
+
+static const char *const sph_proj_names[FSR_VR_PROJ_N] = {
+    "DUAL FISHEYE", "VR180 SBS", "EQUIRECT 360"
+};
 
 static int sph_src_w, sph_src_h;   /* source size for the pass about to run */
 
@@ -756,14 +798,36 @@ void fsr_sphere_set(int on)
 
 int fsr_sphere_setting(void) { return sph.on; }
 int fsr_sphere_active(void)  { return sph.on && sphere_prog != 0; }
+int fsr_sphere_proj(void)    { return sph.proj; }
+
+const char *fsr_sphere_proj_name(int proj)
+{
+    return proj >= 0 && proj < FSR_VR_PROJ_N ? sph_proj_names[proj] : "?";
+}
+
+void fsr_sphere_set_proj(int proj)
+{
+    if (proj < 0 || proj >= FSR_VR_PROJ_N || proj == sph.proj)
+        return;
+    sph.proj = proj;
+    /* A 180 view that was turned to the back of a 360 one would open on
+     * nothing at all, so the look resets with the layout. */
+    fsr_sphere_reset();
+}
 
 void fsr_sphere_look(float dyaw, float dpitch)
 {
     const float lim = 1.5533431f;   /* 89 deg: never quite look along the pole */
 
     sph.yaw += dyaw;
-    if (sph.yaw >  (float)M_PI) sph.yaw -= 2.0f * (float)M_PI;
-    if (sph.yaw < -(float)M_PI) sph.yaw += 2.0f * (float)M_PI;
+    if (sph.proj == FSR_VR_SBS180) {
+        /* Only the front hemisphere exists, so the turn stops at its edge
+         * instead of wrapping the view round into the black. */
+        sph.yaw = av_clipf(sph.yaw, -(float)M_PI * 0.5f, (float)M_PI * 0.5f);
+    } else {
+        if (sph.yaw >  (float)M_PI) sph.yaw -= 2.0f * (float)M_PI;
+        if (sph.yaw < -(float)M_PI) sph.yaw += 2.0f * (float)M_PI;
+    }
     sph.pitch = av_clipf(sph.pitch + dpitch, -lim, lim);
     sph.gen++;
 }
@@ -946,6 +1010,7 @@ int fsr_init(SDL_Renderer *renderer)
         sph_pitch_loc   = gl.GetUniformLocation(sphere_prog, "pitch");
         sph_tanhalf_loc = gl.GetUniformLocation(sphere_prog, "tanHalf");
         sph_aspect_loc  = gl.GetUniformLocation(sphere_prog, "aspect");
+        sph_proj_loc    = gl.GetUniformLocation(sphere_prog, "proj");
     }
     if (!easu_prog || !rcas_prog || !copy_prog) {
         fsr_uninit();
@@ -1132,6 +1197,7 @@ static int run_pass2(SDL_Renderer *renderer, GLuint prog, SDL_Texture *src,
         gl.Uniform1f(sph_pitch_loc, sph.pitch);
         gl.Uniform1f(sph_tanhalf_loc, tanf(sph.fov * 0.5f));
         gl.Uniform1f(sph_aspect_loc, (float)dh / dw);
+        gl.Uniform1i(sph_proj_loc, sph.proj);
     }
     if (prog == copy_prog) {
         gl.Uniform1f(copy_sat_loc, sat_amount);
@@ -3939,14 +4005,19 @@ int fsr_draw(SDL_Renderer *renderer, SDL_Texture *vid_texture,
              const SDL_Rect *rect, int flip_v, float sharpness)
 {
     GLfloat con0[4];
-    int engaged;
+    int engaged, sphere;
 
     if (fsr_state != 1 || frame_width <= 0 || frame_height <= 0)
         return 0;
 
+    /* A software-decoded 360 file gets the same viewer the hardware path
+     * has: without this the sphere was silently skipped and the raw frame
+     * went up, which is what a VP9 or AV1 panorama, or -hwaccel none, lands
+     * on. The viewer runs whether or not there is an upscale to do. */
+    sphere  = fsr_sphere_active() && fsr_sphere_fits(frame_width, frame_height);
     engaged = rect->w > frame_width || rect->h > frame_height;
     log_engage_transition(engaged, frame_width, frame_height, rect);
-    if (!engaged)
+    if (!engaged && !sphere)
         return 0;
 
     if (ensure_textures(renderer, frame_width, frame_height, rect->w, rect->h) < 0)
@@ -3960,6 +4031,15 @@ int fsr_draw(SDL_Renderer *renderer, SDL_Texture *vid_texture,
     SDL_RenderCopyEx(renderer, vid_texture, NULL, NULL, 0, NULL,
                      flip_v ? SDL_FLIP_VERTICAL : SDL_FLIP_NONE);
 
+    if (sphere) {
+        /* Pass 1': the ray lookup instead of the upscale - it already reads
+         * the whole source, so EASU would have nothing left to scale. */
+        sph_src_w = frame_width;
+        sph_src_h = frame_height;
+        if (run_pass(renderer, sphere_prog, native_tex, easu_tex,
+                     rect->w, rect->h, NULL, 0.0f) < 0)
+            goto fail;
+    } else {
     /* Pass 1: EASU upscale to the display rect size. */
     con0[0] = (GLfloat)frame_width  / rect->w;
     con0[1] = (GLfloat)frame_height / rect->h;
@@ -3968,9 +4048,12 @@ int fsr_draw(SDL_Renderer *renderer, SDL_Texture *vid_texture,
     if (run_pass(renderer, easu_prog, native_tex, easu_tex,
                  rect->w, rect->h, con0, 0.0f) < 0)
         goto fail;
+    }
 
-    /* Pass 2: RCAS sharpen at output resolution. */
-    if (run_pass(renderer, rcas_prog, easu_tex, out_tex,
+    /* Pass 2: RCAS sharpen at output resolution. With the viewer running
+     * and no upscale to sharpen - the FSR bypass case - this is a straight
+     * copy, so -nofsr does not quietly sharpen a 360 view. */
+    if (run_pass(renderer, engaged ? rcas_prog : copy_prog, easu_tex, out_tex,
                  rect->w, rect->h, NULL, exp2f(-sharpness)) < 0)
         goto fail;
 

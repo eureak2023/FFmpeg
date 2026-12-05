@@ -194,9 +194,20 @@ int   fsr_vsr_scale(void);
  * sampled straight from the decoded frame by a shader - nothing is stitched
  * to an intermediate equirectangular picture. */
 void  fsr_sphere_set(int on);
+/* How the source frame lays the sphere out. All three are 2:1 frames, so the
+ * shape cannot tell them apart and the layout has to be chosen - see the 360
+ * viewer notes in ffplay_fsr.c. */
+#define FSR_VR_DFISHEYE 0    /* two fisheye circles, a Gear 360            */
+#define FSR_VR_SBS180   1    /* two 180x180 equirect eyes, left one shown  */
+#define FSR_VR_EQUI360  2    /* one 2:1 equirect panorama                  */
+#define FSR_VR_PROJ_N   3
+
 int   fsr_sphere_setting(void);
 int   fsr_sphere_active(void);
-int   fsr_sphere_fits(int w, int h);      /* frame looks like dual fisheye */
+int   fsr_sphere_fits(int w, int h);      /* frame can carry a sphere (2:1) */
+int   fsr_sphere_proj(void);
+void  fsr_sphere_set_proj(int proj);
+const char *fsr_sphere_proj_name(int proj);
 void  fsr_sphere_look(float dyaw, float dpitch);  /* radians, relative */
 void  fsr_sphere_zoom(int steps);
 void  fsr_sphere_reset(void);

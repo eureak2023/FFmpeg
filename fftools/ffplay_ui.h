@@ -112,12 +112,39 @@ enum { UI_MENU_OPEN = 1, UI_MENU_CLOSE, UI_MENU_FSR, UI_MENU_NR, UI_MENU_FG,
        UI_MENU_SUB_SHOW,
        UI_MENU_FGMULT_2X, UI_MENU_FGMULT_3X, UI_MENU_FGMULT_4X,
        UI_MENU_DLSSNR,
+       /* everything else the hotkeys reach, so none of them has to be
+        * remembered: the player maps each of these back to its own key. */
+       UI_MENU_SHARP_UP, UI_MENU_SHARP_DOWN,
+       UI_MENU_FG_FLOW, UI_MENU_FG_RIFE, UI_MENU_FG_DEBUG,
+       UI_MENU_VSR, UI_MENU_VSR_2X, UI_MENU_VSR_3X, UI_MENU_VSR_4X,
+       UI_MENU_VR360, UI_MENU_VR360_RESET,
+       UI_MENU_VR_DFISH, UI_MENU_VR_SBS180, UI_MENU_VR_EQUI360,
+       UI_MENU_COLOUR_UP, UI_MENU_COLOUR_DOWN,
+       UI_MENU_HDR_UP, UI_MENU_HDR_DOWN,
+       UI_MENU_WIN_50, UI_MENU_WIN_100, UI_MENU_WIN_150, UI_MENU_WIN_200,
+       UI_MENU_FULLSCREEN, UI_MENU_VIS, UI_MENU_STATUS, UI_MENU_SUB_NEXT,
+       UI_MENU_FILE_PREV, UI_MENU_FILE_NEXT, UI_MENU_FILE_DELETE,
        /* audio track i is UI_MENU_ATRACK_BASE + i */
        UI_MENU_ATRACK_BASE = 100 };
-int  ui_context_menu(int fsr_on, int nr_on, int fg_on, int lada_on, int jasna_on,
-                     int fg_mult, int dlss_on,
-                     int aout_mode, int scale_mode, int sub_on,
-                     const UIAudioTracks *atracks,
+
+/* What the menu shows: which items are ticked, which are greyed, and the
+ * figures printed beside the ones that step through a range. It is a struct
+ * rather than a parameter list because the menu now mirrors every option the
+ * hotkeys reach, and that list only ever grows. */
+typedef struct UIMenuState {
+    int fsr, nr, fg, fg_mult, fg_rife, fg_debug;
+    int lada, jasna, dlss;
+    int vsr, vsr_scale;           /* vsr: the setting; vsr_scale: 2, 3 or 4 */
+    int vr360, vr360_ok;          /* on; and whether this frame can take it */
+    int vr_proj;                  /* FSR_VR_* source layout                 */
+    int vis, status;
+    int aout_mode, scale_mode, sub_on;
+    int sharp_pct, colour_pct;    /* shown in the item's own label */
+    int hdr_pct, hdr_active;      /* hdr_active greys the HDR items out */
+    int fullscreen;
+    const UIAudioTracks *atracks;
+} UIMenuState;
+int  ui_context_menu(const UIMenuState *st,
                      void (*on_idle)(void *), void *idle_ctx);
 
 /* Text subtitles (SRT/SMI/ASS), rendered bottom-center with the system
