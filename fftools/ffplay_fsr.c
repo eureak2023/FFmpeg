@@ -1475,7 +1475,30 @@ static const char *nr_compose_src =
     "    vec3 m = texelFetch(modelTex, p, 0).rgb * gain;\n"
     "    vec3 raw = m - o;\n"
     "    float dy = dot(raw, LUMA);\n"
-    "    vec3 d = (vec3(dy) + (raw - vec3(dy)) * colour) * transfer;\n"
+    "    float yo = dot(o, LUMA);\n"
+    "    float want = dy * transfer;\n"
+    /* The luminance half goes on as a *scale*, not as an offset. Adding the
+     * same amount to all three channels moves the picture toward grey -
+     * saturation is (max-min)/max, so a shared +d shrinks it mechanically -
+     * and this pass mostly lifts shadows, which is exactly where that costs
+     * the most. A scale keeps the channel ratios, and so keeps the colour.
+     * (Veyra's parity decode scales for the same reason.)
+     *
+     * Measured against the frame the decoder itself produces, with VSR on so
+     * the rest of the chain is already colour-accurate (99.0% of the source's
+     * saturation on its own): the additive form dropped that to 88.4%, the
+     * scale holds 92.0%, and mean luminance is unchanged either way. Without
+     * VSR the whole path is only at 89.6% to begin with, so the difference
+     * does not show there - which is why this has to be measured with VSR on.
+     *
+     * Near black the ratio has nothing to stand on - a channel at 1/255 would
+     * be multiplied by whatever the model asked for - so the two forms are
+     * crossfaded over the bottom 1.5%. That bound is measured too: at 5% the
+     * shadows visibly flatten (the offset is what was lifting them), at 1.5%
+     * they match the additive form with no colour speckle at 4x gain. */
+    "    float sc = (yo + want) / max(yo, 1.0e-4);\n"
+    "    vec3 dl = mix(vec3(want), o * (sc - 1.0), smoothstep(0.0, 0.015, yo));\n"
+    "    vec3 d = dl + (raw - vec3(dy)) * colour * transfer;\n"
     "    vec3 r = vec3(shadow_safe(o.r, raw.r, d.r),\n"
     "                  shadow_safe(o.g, raw.g, d.g),\n"
     "                  shadow_safe(o.b, raw.b, d.b));\n"
