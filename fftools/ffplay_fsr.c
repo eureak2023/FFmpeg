@@ -331,6 +331,11 @@ static GLint        sph_halffov_loc, sph_feather_loc, sph_yaw_loc, sph_pitch_loc
 static GLint        sph_tanhalf_loc, sph_aspect_loc, sph_proj_loc;
 static GLint        easu_con0_loc, rcas_sharp_loc, rcas_dns_loc, copy_invout_loc;
 static GLint        rcas_hdr_loc, rcas_peak_loc, copy_hdr_loc, copy_peak_loc;
+/* Set while a pass writes into another pass rather than onto the screen.
+ * Colour intensity and tone mapping belong to the last pass in a chain, or
+ * they are applied twice - EASU is already built that way (it touches
+ * neither), but the copy shader does both and has to be told. */
+static int          pass_plain;
 static GLint        rcas_sat_loc, copy_sat_loc;
 /* Colour intensity: 1 leaves the picture alone, 0 is greyscale. Display-side
  * only, like everything else here - the decoded frame is never touched. */
@@ -1200,9 +1205,9 @@ static int run_pass2(SDL_Renderer *renderer, GLuint prog, SDL_Texture *src,
         gl.Uniform1i(sph_proj_loc, sph.proj);
     }
     if (prog == copy_prog) {
-        gl.Uniform1f(copy_sat_loc, sat_amount);
+        gl.Uniform1f(copy_sat_loc, pass_plain ? 1.0f : sat_amount);
         gl.Uniform2f(copy_invout_loc, 1.0f / dw, 1.0f / dh);
-        gl.Uniform1f(copy_hdr_loc, hdr_active ? 1.0f : 0.0f);
+        gl.Uniform1f(copy_hdr_loc, !pass_plain && hdr_active ? 1.0f : 0.0f);
         gl.Uniform1f(copy_peak_loc, hdr_peak);
         gl.Uniform1f(copy_gain_loc, hdr_gain);
     }
@@ -2859,12 +2864,36 @@ int fsr_hw_draw(SDL_Renderer *renderer, AVFrame *frame, const SDL_Rect *rect,
          * corner at 1:1 instead of the fitted picture. Chaining copy into
          * RCAS would scale and sharpen, but both programs tone map, so an
          * HDR source would go through it twice. */
-        const int sharpen = fsr_on && hwgl.w == rect->w && hwgl.h == rect->h;
+        const int same = hwgl.w == rect->w && hwgl.h == rect->h;
+        int ok;
 
-        if (run_pass2(renderer, sharpen ? rcas_prog : copy_prog, NULL,
-                      hwgl.gl_tex[hwgl.cur_slot], out_tex,
-                      rect->w, rect->h, NULL,
-                      sharpen ? exp2f(-sharpness) : 0.0f) < 0) {
+        if (!fsr_on) {
+            ok = run_pass2(renderer, copy_prog, NULL,
+                           hwgl.gl_tex[hwgl.cur_slot], out_tex,
+                           rect->w, rect->h, NULL, 0.0f) >= 0;
+        } else if (same) {
+            ok = run_pass2(renderer, rcas_prog, NULL,
+                           hwgl.gl_tex[hwgl.cur_slot], out_tex,
+                           rect->w, rect->h, NULL, exp2f(-sharpness)) >= 0;
+        } else {
+            /* The slot is bigger than the window - VSR took 1080p to 4K and
+             * the window is still 1080p. RCAS cannot read it directly, so the
+             * copy shader resamples into easu_tex (already the window size)
+             * and RCAS sharpens from there. Without this the most useful
+             * combination of all was unsharpened: VSR is what makes the
+             * colour come out right (99% of the source's saturation against
+             * 89.6% without it), so anyone who wants accurate colour had to
+             * give up the sharpen to get it. */
+            pass_plain = 1;
+            ok = run_pass2(renderer, copy_prog, NULL,
+                           hwgl.gl_tex[hwgl.cur_slot], easu_tex,
+                           rect->w, rect->h, NULL, 0.0f) >= 0;
+            pass_plain = 0;
+            ok = ok && run_pass(renderer, rcas_prog, easu_tex, out_tex,
+                                rect->w, rect->h, NULL,
+                                exp2f(-sharpness)) >= 0;
+        }
+        if (!ok) {
             hwgl.DXUnlockObjects(hwgl.gl_device, 1, &hwgl.gl_object[hwgl.cur_slot]);
             hwgl_unlock();
             goto fail_soft;
