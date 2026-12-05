@@ -7122,7 +7122,15 @@ int main(int argc, char **argv)
                 do_exit(NULL);
             }
         } else {
-            if (fsr)
+            /* The 360 viewer, neural rendering and VSR are all passes in
+             * the same GL pipeline, so each needs the opengl driver just as
+             * much as FSR: asking for it only for fsr left a -nofsr run on
+             * direct3d, where the pipeline cannot come up at all and the raw
+             * frame was shown instead. That silently killed -vr360, and
+             * -dlss_nr and -vsr with it - the two the user is most likely to
+             * pair with -nofsr, since they are the reason to turn the
+             * upscaler off and keep the rest. */
+            if (fsr || vr360 || dlss_nr || vsr)
                 SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
             /* Before the renderer: ncnn's Vulkan device must exist first or
              * the SDL OpenGL renderer is left broken (see fsr_rife_boot), and
@@ -7164,9 +7172,14 @@ int main(int argc, char **argv)
             fsr_timer_init();
             ui_init(renderer);
             ui_set_window(window, input_filename ? input_filename : program_name);
-            if (fsr && fsr_init(renderer) < 0)
-                av_log(NULL, AV_LOG_WARNING,
-                       "FSR: OpenGL pipeline unavailable, falling back to standard SDL rendering\n");
+            /* vr360, neural rendering and VSR count as much as fsr here:
+             * each is a pass inside this same pipeline, and without them a
+             * -nofsr run used to fall back to copy-back and quietly show the
+             * raw frame. Mirrors the render-driver hint above; keep the two
+             * conditions identical, or the driver is asked for and the
+             * pipeline then never built (or the reverse). */
+            if (fsr || vr360 || dlss_nr || vsr)
+                ensure_gl_pipeline();
             fsr_set_denoise(renderer, fsr_denoise);
             hdr_bright = av_clip(hdr_bright, 0, 200);
             fsr_set_hdr_brightness(hdr_bright / 100.0f);

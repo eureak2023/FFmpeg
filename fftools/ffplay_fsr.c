@@ -1361,18 +1361,77 @@ static int hwgl_exiting;
  * frame on an RTX 5080: 3.2 ms at 720p, 4.3 ms at 1080p, 13.5 ms at 4K. The
  * first two fit any frame rate; 4K fits a 24 fps budget but not a 60 fps one,
  * and it is not what a low-bitrate source looks like anyway. -dlssnr forces
- * it on above the cap for anyone who wants to spend the time. */
+ * it on above the cap for anyone who wants to spend the time.
+ *
+ * Only up to a point, though. The cost is linear in pixels (~1.6 ms/MP from
+ * the numbers above), so 8K (33.5 MP) is ~54 ms a frame - past a 24 fps
+ * budget, let alone the 59.94 fps the 8K sources actually are. Measured on
+ * an 8192x4096 59.94p file: 845 dropped frames in 20 s with the pass on, 46
+ * with it off. There is no frame rate it fits, so forcing it there is not a
+ * trade anyone chose; it just looks broken. 4K DCI (4096x2160, 8.85 MP) is
+ * the largest size that still fits some budget, so that is the ceiling - and
+ * it is a ceiling rather than a warning because `dlss_nr=1` persists in
+ * ffplay.ini, which means "forced" long outlives the file it was meant for. */
 #define NR_MAX_PIXELS (2200000)
+#define NR_FORCE_MAX_PIXELS (9000000)
 
 /* The model hands back a whole picture rather than a correction, and its
  * absolute luminance is arbitrary - measured 1.05x low on a bright scene and
- * 1.40x low on a dark one. So its answer is first scaled to sit where the
- * original's luminance says it should (uniform gain, measured on the GPU),
- * then read as a per-pixel brightness verdict on the original. With colour at
- * 0 only that verdict is taken and the source hue survives untouched, which
- * is what keeps the pass from tinting the film; at 1 the model's own colour
- * comes through as well. maxRatio caps brightening so the model cannot turn a
- * highlight into a cluster of coloured cells. */
+ * 1.40x low on a dark one. So what is taken from it is the *change* it made:
+ * the original is copied to the model's input and to a texture GL can read,
+ * which makes the two bit-identical, and the difference between its answer
+ * and that input is exactly what the model did and nothing else. A global
+ * gain still lands the answer on the original's luminance first, because the
+ * shift above is a scale rather than an offset and would otherwise ride along
+ * in the difference as a flat lift or crush over the whole frame.
+ *
+ * Reading the change instead of the picture is what removes the old failure:
+ * the previous composition divided the model's luminance by the original's to
+ * get a per-pixel ratio, which has no useful precision where the original is
+ * near black - an 8-bit step at value 2 is a 50% ratio - so shadow grain was
+ * amplified exactly where the model is quietest. A difference has the same
+ * precision everywhere.
+ *
+ * The change is then split into its luminance and its colour part so each can
+ * be dialled on its own: colour at 0 keeps the source hue untouched, which is
+ * what keeps the pass from tinting film, and at 1 the model's own colour
+ * denoising comes through. Both halves are scaled by transfer.
+ *
+ * Adding a change back can still leave a channel outside the range, so the
+ * two ends are handled rather than clipped: shadow_safe keeps a negative
+ * change from crossing zero, highlight_soft gives the top a shoulder. Clipping
+ * either end flat is what used to turn a bright surface into a white blob.
+ *
+ * The shape of this - difference against the model's own input, luminance and
+ * colour scaled apart, protected ends - follows what Magpie does for DLSSNR
+ * (GPL-3.0, src/Magpie.Core/DLSSNRColorShader.h), by way of Veyra-NRVideo's
+ * NrResidualComposite.hlsl. The code here is our own and stays in 8-bit
+ * display space; theirs works in linear FP16 and Oklab.
+ *
+ * Veyra decodes the model's answer differently again, with the RenoDX parity
+ * codec (their ParityDecode.hlsl): sRGB-decode to linear, restore the
+ * original's luminance per pixel against the model's *input* rather than a
+ * global gain, correct hue in Oklab, clamp to AP1. That was ported and
+ * measured here, and it is worse for us, for a reason worth recording: their
+ * luminance restoration compares the original against the proxy the model was
+ * fed, and for SDR those two are the same picture, so the whole codec reduces
+ * to a plain blend plus a hue-locked variant - which is what the composition
+ * before this one already was. Run in linear light it then fights our gain,
+ * which is measured on sRGB means, and the frame came out 3.9% dark at a
+ * transfer of 0.35 and 11% dark at 1.0. Do not port it again without moving
+ * the stat pass to linear first.
+ *
+ * Measured against a clean reference the three forms rank: this one holds tone
+ * to 0.02% (the old ratio drifted 1.1%, parity 3.9%), keeps the worst
+ * single-pixel deviation at 15/255 (the old ratio reached 66), and takes
+ * high-frequency energy out of the shadows (-4 to -5%) where the old ratio
+ * added it (+7 to +12%) - that last one being the precision failure described
+ * above, caught in the act. Fidelity metrics (PSNR, SSIM) fall for every form
+ * at every strength, which is what a model that synthesises detail rather
+ * than recovering it is expected to do; they are not the yardstick here.
+ * colour stays at 0: at 1 the model's own chroma roughly triples the deviation
+ * from the source for no SSIM gain, because its absolute colour is as
+ * arbitrary as its luminance (measured means R +0.05 G -0.03 B +0.13). */
 static const char *nr_compose_src =
     "#version 330\n"
     "uniform sampler2D origTex;\n"
@@ -1381,20 +1440,49 @@ static const char *nr_compose_src =
     "uniform float statLod;\n"
     "uniform float transfer;\n"
     "uniform float colour;\n"
-    "uniform float maxRatio;\n"
+    "uniform float ceiling;\n"       /* top of the range, 1.0 for UNORM */
     "out vec4 fragColor;\n"
     "const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);\n"
+    /* Past the point the model's own change would have reached, carry on with
+     * a curve that only approaches zero. Tangent-matched there, so a change
+     * the model did make is reproduced exactly and only an amplified one
+     * bends. */
+    "float shadow_safe(float base, float raw, float want) {\n"
+    "    float anchor_d = min(raw, 0.0);\n"
+    "    float anchor   = base + anchor_d;\n"
+    "    if (anchor > 0.0 && want < anchor_d)\n"
+    "        return anchor / (1.0 + (anchor_d - want) / anchor);\n"
+    "    return base + want;\n"
+    "}\n"
+    /* The same at the top: the room left above the original becomes a soft
+     * shoulder, so a bright surface keeps its gradient instead of flattening
+     * into one value. */
+    "float highlight_soft(float v, float base, float limit) {\n"
+    "    float start = clamp(base, 0.0, limit);\n"
+    "    float room  = max(limit - start, 0.0);\n"
+    "    float knee  = start + room * 0.5;\n"
+    "    float span  = room * 0.5;\n"
+    "    if (v <= knee)\n"
+    "        return v;\n"
+    "    return span > 1e-7 ? knee + span * (1.0 - exp(-(v - knee) / span))\n"
+    "                       : start;\n"
+    "}\n"
     "void main() {\n"
     "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
     "    vec2 mean = textureLod(statTex, vec2(0.5), statLod).rg;\n"
     "    float gain = mean.g > 1e-5 ? clamp(mean.r / mean.g, 0.25, 4.0) : 1.0;\n"
     "    vec3 o = texelFetch(origTex, p, 0).rgb;\n"
     "    vec3 m = texelFetch(modelTex, p, 0).rgb * gain;\n"
-    "    float lo = dot(o, LUMA);\n"
-    "    float ratio = lo > 1.0 / 255.0 ? dot(m, LUMA) / lo : 1.0;\n"
-    "    ratio = clamp(ratio, 0.0, maxRatio);\n"
-    "    vec3 blend = mix(o * ratio, m, colour);\n"
-    "    fragColor = vec4(max(mix(o, blend, transfer), vec3(0.0)), 1.0);\n"
+    "    vec3 raw = m - o;\n"
+    "    float dy = dot(raw, LUMA);\n"
+    "    vec3 d = (vec3(dy) + (raw - vec3(dy)) * colour) * transfer;\n"
+    "    vec3 r = vec3(shadow_safe(o.r, raw.r, d.r),\n"
+    "                  shadow_safe(o.g, raw.g, d.g),\n"
+    "                  shadow_safe(o.b, raw.b, d.b));\n"
+    "    r = vec3(highlight_soft(r.r, o.r, ceiling),\n"
+    "             highlight_soft(r.g, o.g, ceiling),\n"
+    "             highlight_soft(r.b, o.b, ceiling));\n"
+    "    fragColor = vec4(clamp(r, 0.0, ceiling), 1.0);\n"
     "}\n";
 
 /* Luminance of both pictures, subsampled into one small RG texture. Its top
@@ -1423,7 +1511,7 @@ static struct {
     int ready;               /* textures and feature are up for this size   */
     int failed;              /* gave up for this session                    */
     GLuint compose_prog, stat_prog;
-    GLint  statlod_loc, transfer_loc, colour_loc, maxratio_loc, invstat_loc;
+    GLint  statlod_loc, transfer_loc, colour_loc, ceiling_loc, invstat_loc;
     GLuint fbo;
     GLuint stat_tex;
     /* Two sets of textures, because one texture cannot be both. The interop
@@ -1439,6 +1527,7 @@ static struct {
     HANDLE orig_obj, model_obj;
     GLuint orig_gl, model_gl;
     int    w, h;
+    int    big_logged;       /* said once why the pass is off on a huge file */
     float  gain;             /* smoothed luminance match                    */
     float  transfer;         /* how far to move toward the model            */
     float  colour;           /* 0 = source hue only                         */
@@ -1460,6 +1549,18 @@ static int nr_slots_rw(int w, int h)
         return 0;
     if (!gl.GenFramebuffers || !gl.GenerateMipmap)
         return 0;
+    /* The hard ceiling, which -dlssnr does not lift - see NR_MAX_PIXELS.
+     * w/h is the size the pass would run at, which is the VideoProcessor
+     * output rather than the source: VSR 4x from 1080p lands above the
+     * ceiling too, and at 7680x4320 it costs what a native 8K frame does. */
+    if ((int64_t)w * h > NR_FORCE_MAX_PIXELS) {
+        if (nrgl.want > 0 && !nrgl.big_logged) {
+            nrgl.big_logged = 1;
+            av_log(NULL, AV_LOG_INFO,
+                   "DLSS-NR: not used above 4K (frame is %dx%d)\n", w, h);
+        }
+        return 0;
+    }
     return nrgl.want > 0 || (int64_t)w * h <= NR_MAX_PIXELS;
 }
 
@@ -1550,7 +1651,7 @@ static int nr_gl_setup(int w, int h)
         nrgl.statlod_loc  = gl.GetUniformLocation(nrgl.compose_prog, "statLod");
         nrgl.transfer_loc = gl.GetUniformLocation(nrgl.compose_prog, "transfer");
         nrgl.colour_loc   = gl.GetUniformLocation(nrgl.compose_prog, "colour");
-        nrgl.maxratio_loc = gl.GetUniformLocation(nrgl.compose_prog, "maxRatio");
+        nrgl.ceiling_loc  = gl.GetUniformLocation(nrgl.compose_prog, "ceiling");
         nrgl.invstat_loc  = gl.GetUniformLocation(nrgl.stat_prog, "invStat");
         {
             GLint prev_prog = 0, loc;
@@ -1698,7 +1799,7 @@ static int nr_gl_compose(int slot)
             gl.Uniform1f(nrgl.statlod_loc, (float)NR_STAT_LEVEL);
             gl.Uniform1f(nrgl.transfer_loc, nrgl.transfer);
             gl.Uniform1f(nrgl.colour_loc, nrgl.colour);
-            gl.Uniform1f(nrgl.maxratio_loc, 2.0f);
+            gl.Uniform1f(nrgl.ceiling_loc, 1.0f);
             gl.DrawArrays(GL_TRIANGLES, 0, 3);
             ok = 1;
         }
